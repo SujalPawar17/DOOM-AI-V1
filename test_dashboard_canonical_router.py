@@ -23,19 +23,32 @@ def _ok(text="router-ok"):
 
 class TestDashboardCanonicalRouter(unittest.TestCase):
     def setUp(self):
+        import time
         import httpx
+        import dashboard.ask_session as ask_session
         from dashboard.server import app
 
         self.httpx = httpx
         self.app = app
+        # V14.1: /api/agent/* requires the owner session + CSRF + allowed origin; this suite
+        # tests the router contract, so it calls the route as an authenticated owner.
+        self._raw, self._csrf = "router-test-session", "router-test-csrf"
+        row = {"owner_id": "sujal", "session_id_hash": ask_session.hash_session_token(self._raw),
+               "csrf_token": self._csrf, "expires_at": time.time() + 3600, "revoked_at": None}
+        self._session = patch.object(ask_session.proactive_store, "get_ask_session",
+                                     side_effect=lambda h: row if h == row["session_id_hash"] else None)
+        self._session.start()
+        self.addCleanup(self._session.stop)
 
     def _post(self, model: str, prompt: str = "hello"):
         async def _run():
             transport = self.httpx.ASGITransport(app=self.app)
-            async with self.httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            async with self.httpx.AsyncClient(transport=transport, base_url="http://localhost:8000",
+                                              cookies={"doom_ask_sid": self._raw}) as client:
                 return await client.post(
                     "/api/agent/chat",
                     json={"prompt": prompt, "model": model, "mode": "pair_programmer"},
+                    headers={"Origin": "http://localhost:8000", "X-DOOM-CSRF": self._csrf},
                 )
 
         return asyncio.run(_run())

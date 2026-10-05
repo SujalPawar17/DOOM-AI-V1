@@ -16,7 +16,7 @@ if parent_dir not in sys.path:
 
 load_dotenv()
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, Query, UploadFile, File, Form
+from fastapi import FastAPI, HTTPException, Query, Request, UploadFile, File, Form
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import HTMLResponse, JSONResponse, FileResponse
 from fastapi.middleware.cors import CORSMiddleware
@@ -24,19 +24,53 @@ from pydantic import BaseModel
 
 from core.model_router import NoCapableProviderError, model_router
 from core.orchestrator import doom_core
+from core.v14 import security_audit
+from core.v14.http_boundary import SecurityBoundaryMiddleware, safe_origins, session_of
+from core.v14.workspace import WorkspaceViolation, canonical, is_sensitive, resolve_readable, within_any
 
 app = FastAPI(title="DOOM Cyber IDE — Autonomous AI Development Environment", version="2.0.0")
 
+
+def _ide_origins() -> frozenset:
+    raw = os.getenv("DOOM_IDE_ALLOWED_ORIGINS", "").strip()
+    defaults = ("http://127.0.0.1:8500", "http://localhost:8500")
+    return safe_origins(raw.split(",") if raw else defaults)
+
+
+def _load_owner_session(raw: str):
+    from dashboard.ask_session import load_session_from_raw
+    return load_session_from_raw(raw)
+
+
+# V14.1: explicit origin allowlist; every /api/* route needs the owner session (the same
+# HttpOnly ASK session cookie issued by the dashboard unlock) and CSRF on mutations.
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=sorted(_ide_origins()),
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type", "X-DOOM-CSRF"],
+)
+app.add_middleware(
+    SecurityBoundaryMiddleware,
+    surface="IDE",
+    origins=_ide_origins,
+    session_loader=_load_owner_session,
+    cookie_name="doom_ask_sid",
 )
 
 # Active workspace directory (defaults to parent DOOM project root)
 WORKSPACE_ROOT = os.path.abspath(parent_dir)
+
+
+def _workspace_roots() -> List[str]:
+    """V14.1: directories the IDE may open as a workspace (default: the DOOM project)."""
+    raw = os.getenv("DOOM_IDE_WORKSPACE_ROOTS", "").strip()
+    return [p for p in raw.split(os.pathsep) if p.strip()] if raw else [os.path.abspath(parent_dir)]
+
+
+def _terminal_enabled() -> bool:
+    return os.getenv("DOOM_IDE_TERMINAL_ENABLED", "").strip() == "1"
 
 class WorkspaceChange(BaseModel):
     path: str
@@ -110,10 +144,24 @@ def get_language_from_filename(filename: str) -> str:
         return "dockerfile"
     return LANG_MAP.get(ext, "plaintext")
 
-def resolve_path(rel_or_abs: str) -> str:
-    if os.path.isabs(rel_or_abs):
-        return os.path.abspath(rel_or_abs)
-    return os.path.abspath(os.path.join(WORKSPACE_ROOT, rel_or_abs))
+def resolve_path(rel_or_abs: str, *, op: str = "fs") -> str:
+    """V14.1: canonical path (symlinks and '..' resolved) that must stay inside the active
+    workspace and must not name a secret; anything else is refused before any I/O."""
+    try:
+        return resolve_readable(WORKSPACE_ROOT, rel_or_abs or "")
+    except WorkspaceViolation as exc:
+        security_audit.record("IDE_FS", "DENY", str(exc), op=op)
+        raise HTTPException(status_code=403, detail="Path is outside the workspace or not permitted")
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Session bootstrap (V14.1)
+# ─────────────────────────────────────────────────────────────────────────────
+@app.get("/api/session")
+async def ide_session(request: Request):
+    """CSRF token for the authenticated owner session (the boundary already verified the
+    origin and the HttpOnly session cookie)."""
+    sess = session_of(request)
+    return {"ok": True, "csrf": sess.get("csrf_token", ""), "owner": sess.get("owner_id", "")}
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Workspace & File Explorer APIs
@@ -130,7 +178,11 @@ async def get_workspace_info():
 @app.post("/api/workspace/open")
 async def open_workspace(req: WorkspaceChange):
     global WORKSPACE_ROOT
-    target = os.path.abspath(req.path.strip('"').strip("'"))
+    try:
+        target = within_any(_workspace_roots(), os.path.abspath(req.path.strip('"').strip("'")))
+    except WorkspaceViolation:
+        security_audit.record("IDE_WORKSPACE", "DENY", "OUTSIDE_ALLOWED_ROOTS")
+        raise HTTPException(status_code=403, detail="Workspace must be inside DOOM_IDE_WORKSPACE_ROOTS")
     if not os.path.exists(target):
         raise HTTPException(status_code=404, detail=f"Directory does not exist: {target}")
     if not os.path.isdir(target):
@@ -146,7 +198,7 @@ async def open_workspace(req: WorkspaceChange):
 async def get_file_tree(dir_path: Optional[str] = None):
     """Returns the hierarchical file tree of the workspace."""
     global WORKSPACE_ROOT
-    target_dir = resolve_path(dir_path) if dir_path else WORKSPACE_ROOT
+    target_dir = resolve_path(dir_path, op="tree") if dir_path else WORKSPACE_ROOT
     
     if not os.path.exists(target_dir):
         raise HTTPException(status_code=404, detail="Directory not found")
@@ -160,7 +212,7 @@ async def get_file_tree(dir_path: Optional[str] = None):
         try:
             entries = sorted(os.scandir(current_dir), key=lambda e: (not e.is_dir(), e.name.lower()))
             for entry in entries:
-                if entry.name in IGNORED_DIRS or entry.name.startswith(".pytest_cache"):
+                if entry.name in IGNORED_DIRS or entry.name.startswith(".pytest_cache") or is_sensitive(entry.name):
                     continue
                 rel_path = os.path.relpath(entry.path, WORKSPACE_ROOT).replace("\\", "/")
                 if entry.is_dir():
@@ -193,7 +245,7 @@ async def get_file_tree(dir_path: Optional[str] = None):
 
 @app.get("/api/fs/read")
 async def read_file(path: str = Query(...)):
-    full_path = resolve_path(path)
+    full_path = resolve_path(path, op="read")
     if not os.path.exists(full_path):
         raise HTTPException(status_code=404, detail=f"File not found: {path}")
     if os.path.isdir(full_path):
@@ -215,7 +267,8 @@ async def read_file(path: str = Query(...)):
 
 @app.post("/api/fs/write")
 async def write_file(req: FileWriteRequest):
-    full_path = resolve_path(req.path)
+    full_path = resolve_path(req.path, op="write")
+    security_audit.record("IDE_FS", "ALLOW", "WORKSPACE", op="write", size=len(req.content))
     try:
         os.makedirs(os.path.dirname(full_path), exist_ok=True)
         with open(full_path, "w", encoding="utf-8") as f:
@@ -231,7 +284,7 @@ async def write_file(req: FileWriteRequest):
 
 @app.post("/api/fs/create")
 async def create_node(req: FileCreateRequest):
-    full_path = resolve_path(req.path)
+    full_path = resolve_path(req.path, op="create")
     try:
         if req.is_directory:
             os.makedirs(full_path, exist_ok=True)
@@ -246,7 +299,10 @@ async def create_node(req: FileCreateRequest):
 
 @app.post("/api/fs/delete")
 async def delete_node(req: FileDeleteRequest):
-    full_path = resolve_path(req.path)
+    full_path = resolve_path(req.path, op="delete")
+    if full_path == canonical(WORKSPACE_ROOT):
+        raise HTTPException(status_code=403, detail="Refusing to delete the workspace root")
+    security_audit.record("IDE_FS", "ALLOW", "WORKSPACE", op="delete")
     try:
         if not os.path.exists(full_path):
             raise HTTPException(status_code=404, detail="Item not found")
@@ -260,8 +316,9 @@ async def delete_node(req: FileDeleteRequest):
 
 @app.post("/api/fs/rename")
 async def rename_node(req: FileRenameRequest):
-    old_full = resolve_path(req.old_path)
-    new_full = resolve_path(req.new_path)
+    old_full = resolve_path(req.old_path, op="rename")
+    new_full = resolve_path(req.new_path, op="rename")
+    security_audit.record("IDE_FS", "ALLOW", "WORKSPACE", op="rename")
     try:
         if not os.path.exists(old_full):
             raise HTTPException(status_code=404, detail="Source not found")
@@ -272,11 +329,16 @@ async def rename_node(req: FileRenameRequest):
 
 @app.post("/api/fs/upload")
 async def upload_files(target_dir: str = Form(""), files: List[UploadFile] = File(...)):
-    dest_dir = resolve_path(target_dir)
+    dest_dir = resolve_path(target_dir, op="upload")
     os.makedirs(dest_dir, exist_ok=True)
     saved = []
     for file in files:
-        file_path = os.path.join(dest_dir, file.filename)
+        # V14.1: client file names are reduced to a base name and re-confined.
+        name = os.path.basename(str(file.filename or "").replace("\\", "/"))
+        if not name or name in (".", ".."):
+            raise HTTPException(status_code=400, detail="Invalid file name")
+        file_path = resolve_path(os.path.join(dest_dir, name), op="upload")
+        security_audit.record("IDE_FS", "ALLOW", "WORKSPACE", op="upload")
         with open(file_path, "wb") as buffer:
             shutil.copyfileobj(file.file, buffer)
         saved.append(file.filename)
@@ -389,14 +451,23 @@ async def ai_ide_chat(req: AIChatRequest):
 # Terminal Execution Endpoint
 # ─────────────────────────────────────────────────────────────────────────────
 @app.post("/api/terminal/run")
-async def run_terminal_command(req: TerminalExecRequest):
-    """Executes a shell command in the current workspace directory and returns output."""
-    global WORKSPACE_ROOT
-    work_dir = resolve_path(req.cwd) if req.cwd else WORKSPACE_ROOT
-    
+async def run_terminal_command(request: Request, req: TerminalExecRequest):
+    """Executes an owner-typed command in the current workspace and returns its output.
+
+    V14.1: fails closed unless the owner explicitly enables it (DOOM_IDE_TERMINAL_ENABLED=1);
+    when enabled it still requires the owner session + CSRF + allowed origin (boundary),
+    runs with an argument vector (no shell=True), a workspace-confined cwd and a timeout,
+    and is audited (without the command text)."""
+    owner = session_of(request).get("owner_id")
+    if not _terminal_enabled():
+        security_audit.record("IDE_TERMINAL", "DENY", "TERMINAL_DISABLED", owner=owner)
+        raise HTTPException(status_code=403, detail="IDE terminal is disabled (owner must set DOOM_IDE_TERMINAL_ENABLED=1)")
+    work_dir = resolve_path(req.cwd, op="terminal_cwd") if req.cwd else canonical(WORKSPACE_ROOT)
+
     cmd = req.command.strip()
     if not cmd:
         return {"output": "", "exit_code": 0}
+    security_audit.record("IDE_TERMINAL", "ALLOW", "OWNER_ENABLED", owner=owner, length=len(cmd))
 
     try:
         process = subprocess.run(
@@ -417,50 +488,10 @@ async def run_terminal_command(req: TerminalExecRequest):
     except subprocess.TimeoutExpired:
         return {"output": "Command timed out after 45 seconds.", "exit_code": -1, "cwd": work_dir}
     except Exception as e:
-        return {"output": f"Execution error: {str(e)}", "exit_code": 1, "cwd": work_dir}
+        return {"output": f"Execution error: {type(e).__name__}", "exit_code": 1, "cwd": work_dir}
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Real-Time Interactive Terminal WebSocket
-# ─────────────────────────────────────────────────────────────────────────────
-@app.websocket("/ws/terminal")
-async def websocket_terminal_endpoint(websocket: WebSocket):
-    await websocket.accept()
-    global WORKSPACE_ROOT
-    try:
-        while True:
-            data = await websocket.receive_text()
-            try:
-                msg = json.loads(data)
-                cmd = msg.get("command", "")
-                cwd = resolve_path(msg.get("cwd", WORKSPACE_ROOT))
-            except Exception:
-                cmd = data
-                cwd = WORKSPACE_ROOT
-            
-            if cmd.strip():
-                try:
-                    proc = await asyncio.create_subprocess_shell(
-                        f"powershell.exe -NoProfile -Command {cmd}",
-                        cwd=cwd,
-                        stdout=asyncio.subprocess.PIPE,
-                        stderr=asyncio.subprocess.PIPE
-                    )
-                    stdout, stderr = await proc.communicate()
-                    out_text = (stdout.decode("utf-8", errors="replace") + stderr.decode("utf-8", errors="replace"))
-                    await websocket.send_text(json.dumps({
-                        "type": "output",
-                        "output": out_text,
-                        "exit_code": proc.returncode,
-                        "cwd": cwd
-                    }))
-                except Exception as ex:
-                    await websocket.send_text(json.dumps({
-                        "type": "error",
-                        "output": str(ex),
-                        "cwd": cwd
-                    }))
-    except WebSocketDisconnect:
-        pass
+# V14.1: the /ws/terminal WebSocket shell was removed (no client used it; it accepted
+# commands from any origin over a WebSocket, where CORS does not apply).
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Mount Static Frontend

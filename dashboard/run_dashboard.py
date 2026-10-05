@@ -30,5 +30,6 @@ if __name__ == "__main__":
     # Launch browser in background thread
     threading.Thread(target=open_browser, daemon=True).start()
     
-    # Start Uvicorn Server
-    uvicorn.run(app, host="0.0.0.0", port=8000, log_level="info")
+    # Start Uvicorn Server (V14.1: loopback unless DOOM_DASHBOARD_HOST + DOOM_ALLOW_NETWORK_BIND=1)
+    from core.v14.http_boundary import bind_host
+    uvicorn.run(app, host=bind_host("DOOM_DASHBOARD_HOST"), port=8000, log_level="info")

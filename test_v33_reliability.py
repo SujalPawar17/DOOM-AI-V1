@@ -310,6 +310,8 @@ class TestV33ReliabilitySuite(unittest.TestCase):
         """Verifies /api/tasks/{task_id}, /api/tasks/resumable, and /api/tasks/{id}/resume via ASGI."""
         import httpx
         from dashboard.server import app
+        from v14_test_session import owner_session  # V14.1: protected routes need the owner session
+        cookies, headers = owner_session(self)
 
         task_id = f"test_api_{uuid.uuid4().hex[:8]}"
         task = task_engine.create_task("API Resume Goal", "MULTI_STEP")
@@ -318,7 +320,7 @@ class TestV33ReliabilitySuite(unittest.TestCase):
         task_engine.pause_task(reason="Awaiting provider")
 
         async def run_api_tests():
-            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost:8000", cookies=cookies, headers=headers) as client:
                 # 1. Test /api/tasks/{task_id}
                 res_get = await client.get(f"/api/tasks/{task_id}")
                 self.assertEqual(res_get.status_code, 200)

@@ -437,6 +437,8 @@ class TestV4CognitiveSuite(unittest.TestCase):
         """Exposes cognitive state safely through REST API via ASGI."""
         import httpx
         from dashboard.server import app
+        from v14_test_session import owner_session  # V14.1: protected routes need the owner session
+        cookies, headers = owner_session(self)
 
         task_id = f"test_api_v4_{uuid.uuid4().hex[:6]}"
         task = task_engine.create_task("API V4 Goal", "MULTI_STEP")
@@ -444,7 +446,7 @@ class TestV4CognitiveSuite(unittest.TestCase):
         task_engine.set_plan_steps(["Step 1"])
 
         async def check_api():
-            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost:8000", cookies=cookies, headers=headers) as client:
                 res = await client.get(f"/api/tasks/{task_id}")
                 self.assertEqual(res.status_code, 200)
                 self.assertEqual(res.json()["task_id"], task_id)

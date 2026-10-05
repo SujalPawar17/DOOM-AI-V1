@@ -14,7 +14,7 @@ if DOOM_ROOT not in sys.path:
 
 load_dotenv(os.path.join(DOOM_ROOT, ".env"))
 
-from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect, HTTPException, Query
+from fastapi import Depends, FastAPI, Request, WebSocket, WebSocketDisconnect, HTTPException, Query
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
@@ -34,14 +34,26 @@ from core.listen import listen_for_command
 from core.commands import submit_user_input
 from core.cognition import cognitive_engine
 
+from core.v14 import security_audit
+from core.v14.http_boundary import SecurityBoundaryMiddleware, bind_host, safe_origins, session_of
+from core.v14.tool_quarantine import authorized_tool_scope
+from core.v14.workspace import WorkspaceViolation, resolve_readable, resolve_within
+
 app = FastAPI(title="DOOM V3 — Personal AI Operating System", version="3.0.0")
 
+
+def _dashboard_origins() -> frozenset:
+    from proactive.config import ask_allowed_origins
+    return safe_origins(ask_allowed_origins())
+
+
+# V14.1: explicit origin allowlist (never "*" with credentials).
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=sorted(_dashboard_origins()),
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PATCH", "DELETE"],
+    allow_headers=["Content-Type", "X-DOOM-CSRF"],
 )
 
 
@@ -71,6 +83,26 @@ class AskOriginMiddleware:
 
 
 app.add_middleware(AskOriginMiddleware)
+
+
+def _load_owner_session(raw: str):
+    from dashboard.ask_session import load_session_from_raw
+    return load_session_from_raw(raw)
+
+
+# V14.1: default-deny boundary for every non-ASK /api/* and /ws/* route (origin + owner
+# session + CSRF on mutations). The ASK plane keeps its own V6.2.6 checks.
+from dashboard.ask_session import ASK_PREFIXES, COOKIE_NAME  # noqa: E402
+
+app.add_middleware(
+    SecurityBoundaryMiddleware,
+    surface="DASHBOARD",
+    origins=_dashboard_origins,
+    session_loader=_load_owner_session,
+    cookie_name=COOKIE_NAME,
+    public={("GET", "/api/status"), ("GET", "/api/clap/status"), ("GET", "/api/proactive/status")},
+    skip_prefixes=ASK_PREFIXES,
+)
 
 connected_clients: List[WebSocket] = []
 dashboard_loop = None
@@ -1203,10 +1235,17 @@ async def resume_task(task_id: str):
     }
 
 @app.post("/api/tasks/{task_id}/approve")
-async def approve_task_action(task_id: str, payload: Optional[Dict[str, Any]] = None):
-    """User authorization for HIGH / CRITICAL risk tool execution with token binding."""
+async def approve_task_action(request: Request, task_id: str, payload: Optional[Dict[str, Any]] = None):
+    """User authorization for HIGH / CRITICAL risk tool execution with token binding.
+    V14.1: owner session required (boundary); the operation token is mandatory and the
+    approval is bound to the approving owner + session."""
+    sess = session_of(request)
     token = payload.get("operation_token") if payload else None
-    success, msg = task_engine.approve_task_action(task_id, operation_token=token)
+    success, msg = task_engine.approve_task_action(
+        task_id, operation_token=token,
+        approver_owner=str(sess.get("owner_id") or ""), approver_session=str(sess.get("session_id_hash") or ""))
+    security_audit.record("LEGACY_APPROVAL", "ALLOW" if success else "DENY", "OK" if success else "REFUSED",
+                          task=task_id, owner=sess.get("owner_id"))
     if not success:
         raise HTTPException(status_code=400, detail=msg)
     return {"status": "APPROVED", "task_id": task_id, "message": msg}
@@ -1249,13 +1288,19 @@ async def get_memory_profile():
     }
 
 @app.post("/api/command")
-async def execute_command(req: CommandRequest):
-    """Executes a natural language goal through the DOOM Core Orchestrator."""
+async def execute_command(request: Request, req: CommandRequest):
+    """Executes a natural language goal through the DOOM Core Orchestrator.
+    V14.1: identity comes only from the authenticated owner session (never request fields)."""
     if not req.goal.strip():
         raise HTTPException(status_code=400, detail="Empty goal provided")
+    from orchestration.identity import identity_from_ask_session_row
+    ident, status = identity_from_ask_session_row(session_of(request))
+    if ident is None:
+        security_audit.record("COMMAND", "DENY", "IDENTITY", status=status)
+        raise HTTPException(status_code=401, detail="Trusted identity required")
 
     start_time = time.time()
-    response = doom_core.process_request(req.goal)
+    response = doom_core.process_request(req.goal, identity=ident)
     duration_ms = round((time.time() - start_time) * 1000, 2)
 
     broadcast_data = {
@@ -1282,8 +1327,10 @@ async def execute_command(req: CommandRequest):
 # Workstation Modes Trigger Endpoint
 # ─────────────────────────────────────────────────────────────────────────────
 @app.post("/api/modes/{mode_name}")
-async def trigger_workstation_mode(mode_name: str):
-    """Triggers high-level Iron Man workstation modes."""
+async def trigger_workstation_mode(request: Request, mode_name: str):
+    """Triggers high-level Iron Man workstation modes.
+    V14.1: reachable only by the authenticated owner (boundary: session + CSRF + origin);
+    the explicit button press is the authorization for quarantined mode tools."""
     mode_map = {
         "code": CodeModeTool(),
         "briefing": DailyBriefingTool(),
@@ -1295,7 +1342,10 @@ async def trigger_workstation_mode(mode_name: str):
     if not tool:
         raise HTTPException(status_code=404, detail=f"Unknown mode '{mode_name}'")
 
-    res = tool.execute()
+    owner = session_of(request).get("owner_id")
+    security_audit.record("WORKSTATION_MODE", "ALLOW", "OWNER_REQUEST", mode=mode_name.lower(), owner=owner)
+    with authorized_tool_scope(f"mode:{mode_name.lower()}"):
+        res = tool.execute()
     output_text = res.output if hasattr(res, "output") else str(res)
 
     # Broadcast to all HUDs
@@ -1448,7 +1498,14 @@ class TypeGenRequest(BaseModel):
     json_data: Any
     target_lang: str = "typescript" # "typescript" or "pydantic"
 
-@app.post("/api/dev/test_endpoint")
+def _require_dev_mode() -> None:
+    """V14.1: /api/dev/* is development-only and fails closed unless explicitly enabled."""
+    if os.getenv("DOOM_DEV_ENDPOINTS_ENABLED", "").strip() != "1":
+        security_audit.record("DEV_ENDPOINT", "DENY", "DEV_MODE_OFF")
+        raise HTTPException(status_code=403, detail="Developer endpoints are disabled (set DOOM_DEV_ENDPOINTS_ENABLED=1)")
+
+
+@app.post("/api/dev/test_endpoint", dependencies=[Depends(_require_dev_mode)])
 async def dev_test_endpoint(req: APITestRequest):
     """Executes live HTTP API benchmark test with latency profiling."""
     from tools.developer_tools import APITesterTool
@@ -1456,19 +1513,26 @@ async def dev_test_endpoint(req: APITestRequest):
     res = tester.execute(url=req.url, method=req.method, headers=req.headers, body=req.body)
     return res.data or {"output": res.output, "success": res.success}
 
-@app.post("/api/dev/scaffold")
+@app.post("/api/dev/scaffold", dependencies=[Depends(_require_dev_mode)])
 async def dev_scaffold_project(req: ScaffoldRequest):
-    """Autonomously scaffolds a production codebase structure with AI customization."""
+    """Autonomously scaffolds a production codebase structure with AI customization.
+    V14.1: development mode only; output confined to the agent workspace."""
     from tools.developer_tools import ProjectScaffolderTool
+    try:
+        target = resolve_within(_agent_workspace(), req.target_dir or "")
+    except WorkspaceViolation:
+        security_audit.record("DEV_SCAFFOLD", "DENY", "OUTSIDE_WORKSPACE")
+        raise HTTPException(status_code=403, detail="Target must be inside the agent workspace")
     scaffolder = ProjectScaffolderTool()
-    res = scaffolder.execute(project_name=req.project_name, template=req.template, description=req.description, target_dir=req.target_dir)
+    with authorized_tool_scope("dev:scaffold"):
+        res = scaffolder.execute(project_name=req.project_name, template=req.template, description=req.description, target_dir=target)
     return {
         "success": res.success,
         "output": res.output,
         "data": res.data
     }
 
-@app.post("/api/dev/generate_types")
+@app.post("/api/dev/generate_types", dependencies=[Depends(_require_dev_mode)])
 async def dev_generate_types(req: TypeGenRequest):
     """Generates TypeScript interfaces or Python Pydantic models via Cost-Guard-wrapped ModelRouter."""
     from core.model_router import NoCapableProviderError, model_router
@@ -1648,15 +1712,32 @@ async def agent_chat_endpoint(req: AgentChatRequest):
             "timestamp": time.strftime("%H:%M:%S")
         })
 
+def _agent_workspace() -> str:
+    """V14.1: the only directory agent/dev file writes may touch (created on demand)."""
+    root = os.getenv("DOOM_AGENT_WORKSPACE", "").strip() or os.path.join(os.path.expanduser("~"), "Desktop",
+                                                                        "DOOM_AGENT_WORKSPACE")
+    os.makedirs(root, exist_ok=True)
+    return root
+
+
+def _agent_read_root() -> str:
+    return os.getenv("DOOM_AGENT_READ_ROOT", "").strip() or DOOM_ROOT
+
+
 @app.post("/api/agent/write_code_file")
-async def agent_write_code_file(req: AgentFileWriteRequest):
-    """Writes generated code directly to disk with 1 click."""
-    target_path = req.file_path.strip()
-    if not os.path.isabs(target_path):
-        target_path = os.path.join(os.path.expanduser("~"), "Desktop", target_path)
+async def agent_write_code_file(request: Request, req: AgentFileWriteRequest):
+    """Writes generated code to disk with 1 click.
+    V14.1: owner session + CSRF (boundary); confined to the agent workspace."""
+    owner = session_of(request).get("owner_id")
+    try:
+        target_path = resolve_within(_agent_workspace(), req.file_path, allow_root=False)
+    except WorkspaceViolation as exc:
+        security_audit.record("AGENT_WRITE", "DENY", str(exc), owner=owner)
+        raise HTTPException(status_code=403, detail="Path must be inside the agent workspace")
     os.makedirs(os.path.dirname(target_path), exist_ok=True)
     with open(target_path, "w", encoding="utf-8") as f:
         f.write(req.content)
+    security_audit.record("AGENT_WRITE", "ALLOW", "WORKSPACE", owner=owner, size=len(req.content))
     if postgres_manager.is_connected():
         postgres_manager.save_semantic_fact(
             key=f"agent_edited_{os.path.basename(target_path)}",
@@ -1666,37 +1747,36 @@ async def agent_write_code_file(req: AgentFileWriteRequest):
     return {"success": True, "path": target_path, "message": f"Saved {len(req.content)} bytes to {target_path}"}
 
 @app.post("/api/agent/run_code_terminal")
-async def agent_run_code_terminal(req: AgentTerminalRunRequest):
-    """Executes code or terminal command autonomously on Windows."""
-    from tools.terminal_tools import ExecuteTerminalCommandTool
-    tool = ExecuteTerminalCommandTool()
-    res = tool.execute(command=req.command)
-    return {"success": res.success, "output": res.output}
+async def agent_run_code_terminal(request: Request, req: AgentTerminalRunRequest):
+    """V14.1: fails closed. Running AI-generated commands needs a per-command approval
+    channel, which does not exist yet; nothing is executed."""
+    security_audit.record("AGENT_TERMINAL", "DENY", "APPROVAL_CHANNEL_UNAVAILABLE",
+                          owner=session_of(request).get("owner_id"))
+    raise HTTPException(status_code=403, detail="Agent terminal execution is disabled until a per-command approval channel exists")
 
 @app.get("/api/agent/read_file")
-async def agent_read_file(path: str = Query(...)):
-    """Reads a file from the workspace to include as agent context."""
+async def agent_read_file(request: Request, path: str = Query(...)):
+    """Reads a file from the workspace to include as agent context.
+    V14.1: confined to the DOOM workspace; secrets (.env, keys, vault) are never readable."""
     try:
-        full_path = path if os.path.isabs(path) else os.path.join(r"C:\Users\dell\Desktop\DOOM", path)
-        if not os.path.exists(full_path):
-            return JSONResponse(status_code=404, content={"error": f"File not found: {full_path}"})
+        full_path = resolve_readable(_agent_read_root(), path)
+    except WorkspaceViolation as exc:
+        security_audit.record("AGENT_READ", "DENY", str(exc), owner=session_of(request).get("owner_id"))
+        return JSONResponse(status_code=403, content={"error": "Path not readable"})
+    try:
+        if not os.path.isfile(full_path):
+            return JSONResponse(status_code=404, content={"error": "File not found"})
         with open(full_path, "r", encoding="utf-8", errors="ignore") as f:
             content = f.read(8000)
         return {"path": full_path, "content": content, "lines": content.count("\n") + 1}
     except Exception as e:
-        return JSONResponse(status_code=500, content={"error": str(e)})
+        return JSONResponse(status_code=500, content={"error": type(e).__name__})
 
 # ─────────────────────────────────────────────────────────────────────────────
-# DOOM IDE — Standalone Code Editor Routes
+# DOOM IDE — editor chat (V14.1: the unused /api/ide/{files,read,write,run} routes were
+# removed — no caller in any frontend, script, test or document; editing and terminal
+# features live in the separately secured IDE app, ide/server.py)
 # ─────────────────────────────────────────────────────────────────────────────
-class IDEWriteRequest(BaseModel):
-    path: str
-    content: str
-
-class IDERunRequest(BaseModel):
-    command: str
-    cwd: str = ""
-
 class IDEChatRequest(BaseModel):
     prompt: str
     model: str = "groq"
@@ -1704,104 +1784,6 @@ class IDEChatRequest(BaseModel):
     file_path: str = ""
     file_content: str = ""
     language: str = ""
-
-@app.get("/api/ide/files")
-async def ide_list_files(path: str = ""):
-    """List directory contents for the IDE file explorer."""
-    import pathlib
-    try:
-        base = path if path else os.path.expanduser("~")
-        base = os.path.abspath(base)
-        if not os.path.exists(base):
-            return JSONResponse(status_code=404, content={"error": "Path not found"})
-        
-        items = []
-        try:
-            entries = sorted(os.scandir(base), key=lambda e: (not e.is_dir(), e.name.lower()))
-            for entry in entries:
-                if entry.name.startswith('.') and entry.name not in ['.env', '.gitignore']:
-                    continue
-                try:
-                    items.append({
-                        "name": entry.name,
-                        "path": entry.path.replace("\\", "/"),
-                        "type": "directory" if entry.is_dir() else "file",
-                        "size": entry.stat().st_size if entry.is_file() else 0,
-                        "ext": os.path.splitext(entry.name)[1].lower() if entry.is_file() else ""
-                    })
-                except:
-                    pass
-        except PermissionError:
-            pass
-        
-        return {"path": base.replace("\\", "/"), "items": items, "parent": str(pathlib.Path(base).parent).replace("\\", "/")}
-    except Exception as e:
-        return JSONResponse(status_code=500, content={"error": str(e)})
-
-@app.get("/api/ide/read")
-async def ide_read_file(path: str):
-    """Read file content for the IDE editor."""
-    try:
-        path = os.path.abspath(path)
-        if not os.path.isfile(path):
-            return JSONResponse(status_code=404, content={"error": "File not found"})
-        size = os.path.getsize(path)
-        if size > 2 * 1024 * 1024:  # 2MB limit
-            return JSONResponse(status_code=413, content={"error": "File too large (>2MB)"})
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
-            content = f.read()
-        ext = os.path.splitext(path)[1].lower()
-        lang_map = {
-            ".py":"python",".js":"javascript",".ts":"typescript",".jsx":"javascript",
-            ".tsx":"typescript",".html":"html",".css":"css",".json":"json",
-            ".md":"markdown",".sh":"shell",".bash":"shell",".yml":"yaml",
-            ".yaml":"yaml",".toml":"toml",".txt":"plaintext",".env":"plaintext",
-            ".sql":"sql",".rs":"rust",".go":"go",".java":"java",".cpp":"cpp",
-            ".c":"c",".cs":"csharp",".rb":"ruby",".php":"php",".kt":"kotlin",
-            ".swift":"swift",".r":"r",".scala":"scala"
-        }
-        return {
-            "path": path.replace("\\","/"),
-            "content": content,
-            "language": lang_map.get(ext, "plaintext"),
-            "lines": content.count("\n") + 1,
-            "size": size
-        }
-    except Exception as e:
-        return JSONResponse(status_code=500, content={"error": str(e)})
-
-@app.post("/api/ide/write")
-async def ide_write_file(req: IDEWriteRequest):
-    """Save file content from the IDE editor."""
-    try:
-        path = os.path.abspath(req.path)
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(req.content)
-        return {"success": True, "path": path.replace("\\","/"), "bytes": len(req.content.encode())}
-    except Exception as e:
-        return JSONResponse(status_code=500, content={"error": str(e)})
-
-@app.post("/api/ide/run")
-async def ide_run_command(req: IDERunRequest):
-    """Run a terminal command from the IDE terminal panel."""
-    import subprocess
-    try:
-        cwd = req.cwd if req.cwd and os.path.isdir(req.cwd) else os.getcwd()
-        result = subprocess.run(
-            req.command, shell=True, cwd=cwd,
-            capture_output=True, text=True, timeout=30
-        )
-        return {
-            "success": result.returncode == 0,
-            "stdout": result.stdout,
-            "stderr": result.stderr,
-            "returncode": result.returncode
-        }
-    except subprocess.TimeoutExpired:
-        return {"success": False, "stdout": "", "stderr": "Command timed out (30s)", "returncode": -1}
-    except Exception as e:
-        return JSONResponse(status_code=500, content={"error": str(e)})
 
 @app.post("/api/ide/chat")
 async def ide_chat(req: IDEChatRequest):
@@ -1973,6 +1955,7 @@ html,body{height:100%;background:#050b14;color:#e0f2fe;font-family:system-ui,-ap
 .status-bar{display:flex;align-items:center;gap:1rem;padding:0.2rem 1rem;background:#030810;border-top:1px solid rgba(0,240,255,0.06);font-size:0.65rem;font-family:ui-monospace,Consolas,'Courier New',monospace;color:#3a4a5c;flex-shrink:0}
 .status-item{display:flex;align-items:center;gap:0.3rem}.status-dot{width:6px;height:6px;border-radius:50%;background:#00ff9d}
 </style>
+<script src="/js/csrf_fetch.js?v=14.1"></script>
 </head>
 <body>
 <div class="ide-layout">
@@ -2268,4 +2251,4 @@ app.mount("/", StaticFiles(directory=static_dir, html=True), name="static")
 if __name__ == "__main__":
     import uvicorn
     print("[*] Starting DOOM V3 OS Dashboard on http://localhost:8000 ...")
-    uvicorn.run(app, host="0.0.0.0", port=8000, log_level="info")
+    uvicorn.run(app, host=bind_host("DOOM_DASHBOARD_HOST"), port=8000, log_level="info")

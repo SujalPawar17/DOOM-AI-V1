@@ -124,8 +124,11 @@ def execute_with_timeout(func, timeout_seconds: int, *args, **kwargs):
     The background thread may continue running until it naturally completes (Python
     threads cannot be forcibly killed), but the orchestrator will not block on it.
     """
+    import contextvars
     executor = ThreadPoolExecutor(max_workers=1)
-    future = executor.submit(func, *args, **kwargs)
+    # V14.1: run in a copy of the caller's context so an explicitly authorized tool scope
+    # (core.v14.tool_quarantine) reaches nested tool calls made by the worker thread.
+    future = executor.submit(contextvars.copy_context().run, func, *args, **kwargs)
     try:
         result = future.result(timeout=timeout_seconds)
         executor.shutdown(wait=False)
@@ -174,6 +177,12 @@ class BaseTool(ABC):
 
     def execute(self, **kwargs) -> ToolResult:
         """Execute with hard timeout enforcement. Returns structured timeout observation on failure."""
+        # V14.1: dangerous legacy capabilities are quarantined unless an authenticated owner
+        # request opened an explicit authorized scope (fail closed by default).
+        from core.v14.tool_quarantine import refusal
+        refused = refusal(self)
+        if refused is not None:
+            return refused
         start_t = time.time()
         try:
             result, timed_out = execute_with_timeout(self._execute_impl, self.timeout, **kwargs)

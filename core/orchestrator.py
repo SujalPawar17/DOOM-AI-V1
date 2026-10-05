@@ -140,11 +140,15 @@ class DOOMCore:
                     merged_context["lang"] = lang
                 if project_id:
                     merged_context["project_id"] = project_id
-                cognitive_state = self.cognition.process(
-                    user_prompt,
-                    context=merged_context,
-                    project_id=project_id,
-                )
+                # V14.1: dangerous legacy tools are quarantined (core.v14.tool_quarantine);
+                # any approval raised here is bound to the requesting identity.
+                from core.task_engine import legacy_request_identity
+                with legacy_request_identity(identity):
+                    cognitive_state = self.cognition.process(
+                        user_prompt,
+                        context=merged_context,
+                        project_id=project_id,
+                    )
             except Exception as cog_err:
                 print(f"[DOOM CORE] [COGNITIVE ERROR] {type(cog_err).__name__}")
                 emit(

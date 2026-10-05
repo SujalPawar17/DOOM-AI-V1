@@ -22,7 +22,9 @@ from proactive.config import (
 from proactive.store import proactive_store
 
 COOKIE_NAME = "doom_ask_sid"
-COOKIE_PATH = "/api/proactive/"
+# V14.1: the owner session authenticates every protected route (dashboard and IDE), not
+# only the ASK plane; the cookie stays HttpOnly + SameSite=Strict.
+COOKIE_PATH = "/"
 CSRF_HEADER = "X-DOOM-CSRF"
 ASK_PREFIXES = (
     "/api/proactive/session",
@@ -97,7 +99,10 @@ def create_session(owner_id: str) -> Tuple[str, str, float]:
 
 
 def load_session(request: Request) -> Optional[Dict[str, Any]]:
-    raw = request.cookies.get(COOKIE_NAME) or ""
+    return load_session_from_raw(request.cookies.get(COOKIE_NAME) or "")
+
+
+def load_session_from_raw(raw: str) -> Optional[Dict[str, Any]]:
     if not raw:
         return None
     row = proactive_store.get_ask_session(hash_session_token(raw))

@@ -23,8 +23,10 @@ def open_browser():
     webbrowser.open(url)
 
 def main():
+    from core.v14.http_boundary import bind_host
     port = int(os.getenv("DOOM_IDE_PORT", "8500"))
-    host = os.getenv("DOOM_IDE_HOST", "0.0.0.0")
+    # V14.1: loopback unless DOOM_IDE_HOST is set and DOOM_ALLOW_NETWORK_BIND=1
+    host = bind_host("DOOM_IDE_HOST")
 
     print("=" * 60)
     print(" [*] DOOM CYBER IDE -- AUTONOMOUS AI DEVELOPMENT STUDIO")

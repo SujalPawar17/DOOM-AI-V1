@@ -44,7 +44,7 @@ class PostgresManager:
     """
     def __init__(self):
         self.user = os.getenv("DB_USER", "postgres")
-        self.password = os.getenv("DB_PASSWORD", "Admin@123")
+        self.password = os.getenv("DB_PASSWORD", "")  # V14.1: no default credential
         self.host = os.getenv("DB_HOST", "localhost")
         self.port = int(os.getenv("DB_PORT", "5432"))
         self.dbname = os.getenv("DB_NAME", "Doom")
@@ -53,7 +53,11 @@ class PostgresManager:
         self._connected = False
         self._initialized = False
 
-        if PSYCOPG2_AVAILABLE:
+        # V14.1: fail closed without configured credentials (no hardcoded fallback).
+        self.config_error = "" if self.password else "DB_PASSWORD_NOT_CONFIGURED"
+        if self.config_error:
+            print("[POSTGRES] [CONFIG] DB_PASSWORD is not configured; database features disabled.")
+        elif PSYCOPG2_AVAILABLE:
             self._init_db()
 
     def _get_connection_params(self, dbname: Optional[str] = None) -> Dict[str, Any]:

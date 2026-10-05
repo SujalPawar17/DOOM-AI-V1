@@ -11,8 +11,27 @@ import uuid
 import json
 import os
 from typing import List, Dict, Any, Optional, Callable, Tuple
+from contextlib import contextmanager
+from contextvars import ContextVar
 from core.state_machine import state_machine, DoomState
 from database.postgres_db import postgres_manager
+
+# V14.1: identity of the request driving the legacy engine, so approvals can be bound to it.
+_LEGACY_REQUESTER: ContextVar[Optional[Dict[str, str]]] = ContextVar("doom_legacy_requester", default=None)
+
+
+@contextmanager
+def legacy_request_identity(identity: Any):
+    """Record the (authenticated) requester for approvals raised during this request."""
+    value = None
+    if identity is not None:
+        value = {"owner_id": str(getattr(identity, "owner_id", "") or ""),
+                 "session_id": str(getattr(identity, "session_id", "") or "")}
+    token = _LEGACY_REQUESTER.set(value)
+    try:
+        yield
+    finally:
+        _LEGACY_REQUESTER.reset(token)
 
 
 def _emit_task_status_safe(task_id: str, status: str) -> None:
@@ -373,15 +392,21 @@ class TaskEngine:
         self._active_task.user_approval_required = True
 
         import hashlib
+        import secrets
         args_repr = json.dumps(tool_args, sort_keys=True, default=str)
-        op_token = hashlib.sha256(f"{self._active_task.task_id}::{tool_name}::{args_repr}".encode()).hexdigest()[:16]
+        # V14.1: bound to task + tool + args and unguessable (random nonce).
+        op_token = hashlib.sha256(
+            f"{self._active_task.task_id}::{tool_name}::{args_repr}::{secrets.token_hex(16)}".encode()).hexdigest()[:32]
+        requester = _LEGACY_REQUESTER.get() or {}
 
         self._active_task.pending_tool_call = {
             "name": tool_name,
             "args": tool_args,
             "operation_id": operation_id or f"op_{time.time_ns()}",
             "operation_token": op_token,
-            "timestamp": time.time()
+            "timestamp": time.time(),
+            "requester_owner": requester.get("owner_id", ""),
+            "requester_session": requester.get("session_id", ""),
         }
         state_machine.transition_to(
             DoomState.WAITING_FOR_APPROVAL,
@@ -392,10 +417,16 @@ class TaskEngine:
         _emit_task_status_safe(self._active_task.task_id, TaskStatus.WAITING_FOR_APPROVAL.value)
         return op_token
 
-    def approve_task_action(self, task_id: str, operation_token: Optional[str] = None) -> Tuple[bool, str]:
+    def approve_task_action(self, task_id: str, operation_token: Optional[str] = None, *,
+                            approver_owner: Optional[str] = None, approver_session: str = "") -> Tuple[bool, str]:
         """
         Validates approval binding, guards against stale approvals, changed actions,
         or approving a non-waiting task.
+
+        V14.1: the operation token is mandatory; the approver must be the owner (the HTTP
+        route passes the authenticated session owner; omitted = trusted in-process caller,
+        i.e. the configured owner) and, when the request was made from a session, the
+        approval must come from that same session.
         """
         task = self._active_task if (self._active_task and self._active_task.task_id == task_id) else self.get_task_by_id(task_id)
         if not task:
@@ -410,10 +441,23 @@ class TaskEngine:
         if req_time and (time.time() - req_time > 600.0):
             return False, "Approval has expired (stale > 10m)"
 
-        # Check operation token if provided
-        expected_token = task.pending_tool_call.get("operation_token")
-        if operation_token and expected_token and operation_token != expected_token:
+        # V14.1: operation token is mandatory and must match (constant-time)
+        import hmac
+        expected_token = str(task.pending_tool_call.get("operation_token") or "")
+        if not operation_token or not expected_token:
+            return False, "Approval token required"
+        if not hmac.compare_digest(str(operation_token).encode(), expected_token.encode()):
             return False, "Approval token mismatch: underlying action or arguments changed"
+
+        # V14.1: owner + session binding
+        from proactive.config import OWNER_ID
+        owner = OWNER_ID if approver_owner is None else str(approver_owner)
+        required_owner = str(task.pending_tool_call.get("requester_owner") or OWNER_ID)
+        if not owner or owner != required_owner:
+            return False, "Approver is not the task owner"
+        required_session = str(task.pending_tool_call.get("requester_session") or "")
+        if required_session and str(approver_session or "") != required_session:
+            return False, "Approval must come from the requesting session"
 
         task.user_approval_required = False
         task.pending_tool_call = None

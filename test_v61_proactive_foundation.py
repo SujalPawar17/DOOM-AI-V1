@@ -493,7 +493,9 @@ class TestV61ProactiveFoundation(unittest.TestCase):
         from fastapi.testclient import TestClient
         from dashboard.server import app
         os.environ["PROACTIVE_ENABLED"] = "false"
-        c = TestClient(app)
+        from v14_test_session import owner_session  # V14.1: protected HUD routes need the owner session
+        cookies, headers = owner_session(self)
+        c = TestClient(app, base_url="http://localhost:8000", cookies=cookies, headers=headers)
         r = c.get("/api/proactive/status")
         self.assertEqual(r.status_code, 200)
         self.assertFalse(r.json()["enabled"])
@@ -506,7 +508,9 @@ class TestV61ProactiveFoundation(unittest.TestCase):
         from dashboard.server import app
         if not _pg():
             self.skipTest("postgres unavailable")
-        c = TestClient(app)
+        from v14_test_session import owner_session  # V14.1: protected HUD routes need the owner session
+        cookies, headers = owner_session(self)
+        c = TestClient(app, base_url="http://localhost:8000", cookies=cookies, headers=headers)
         self._enable()
         r0 = c.get("/api/proactive/insights")
         self.assertTrue(r0.json()["enabled"])
@@ -525,7 +529,9 @@ class TestV61ProactiveFoundation(unittest.TestCase):
         if not _pg():
             self.skipTest("postgres unavailable")
         self._enable()
-        c = TestClient(app)
+        from v14_test_session import owner_session  # V14.1: protected HUD routes need the owner session
+        cookies, headers = owner_session(self)
+        c = TestClient(app, base_url="http://localhost:8000", cookies=cookies, headers=headers)
         priv = self._insight(privacy_class="PRIVATE", dedupe_key="priv-" + uuid.uuid4().hex)
         pid = proactive_store.insert_insight(priv)
         expired = self._insight(valid_until=time.time() - 10, dedupe_key="exp-" + uuid.uuid4().hex)
@@ -542,7 +548,9 @@ class TestV61ProactiveFoundation(unittest.TestCase):
         from fastapi.testclient import TestClient
         from dashboard.server import app
         self._enable()
-        c = TestClient(app)
+        from v14_test_session import owner_session  # V14.1: protected HUD routes need the owner session
+        cookies, headers = owner_session(self)
+        c = TestClient(app, base_url="http://localhost:8000", cookies=cookies, headers=headers)
         r = c.get("/api/proactive/insights?limit=0")
         self.assertEqual(r.status_code, 200)
         self.assertIn("insights", r.json())
