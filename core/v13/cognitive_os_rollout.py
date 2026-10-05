@@ -134,7 +134,9 @@ class CognitiveOSRollout:
             self.stats[route] += 1
 
     def route(self, text: str, lang: Optional[str], source: str,
-              v8_handler: Callable[[str, Optional[str], str], str]) -> RoutedResponse:
+              v8_handler: Callable[[str, Optional[str], str], str], identity: Any = None) -> RoutedResponse:
+        """V14.2: ``identity`` (trusted local ExecutionIdentity) scopes the DoomOS request to
+        its owner and session instead of DoomOS's environment defaults."""
         if rollout_mode() is RolloutMode.OFF:
             self._count("v8")
             return RoutedResponse(v8_handler(text, lang, source), "v8")
@@ -144,7 +146,11 @@ class CognitiveOSRollout:
             self._count("v8_fallback")
             return RoutedResponse(v8_handler(text, lang, source), "v8_fallback", error)
         try:
-            reply = doom_os.handle_text(text, lang, source=source)
+            if identity is not None:
+                reply = doom_os.handle_text(text, lang, source=source, owner_id=identity.owner_id,
+                                            session_id=identity.session_id)
+            else:
+                reply = doom_os.handle_text(text, lang, source=source)
         except Exception as exc:
             # The request may already have acted; never re-run it on another pipeline.
             self._count("cognitive_error")

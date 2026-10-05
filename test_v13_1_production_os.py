@@ -58,8 +58,22 @@ class RolloutBase(V118TestBase):
         ]
         for p in self.patches:
             p.start()
+        # V14.2: submit_user_input requires a trusted local identity. The harness enrolls the
+        # test owner in memory and pins the test session, so the cognitive OS runs in the same
+        # owner/session scope the assertions use (enrollment, grant and ticket checks still apply).
+        import getpass
+        import proactive.config
+        from core.v14 import local_identity
+        self._owner_patch = patch.object(proactive.config, "OWNER_ID", OWNER)
+        self._owner_patch.start()
+        local_identity.use_local_identity_resolver_for_tests(local_identity.LocalIdentityResolver(
+            enrollment_loader=lambda: {"v": 1, "owner_id": OWNER, "os_user": getpass.getuser()},
+            session_id_factory=lambda: SESSION))
 
     def tearDown(self):
+        from core.v14 import local_identity
+        local_identity.use_local_identity_resolver_for_tests(None)
+        self._owner_patch.stop()
         for p in reversed(self.patches):
             p.stop()
         self.rollout.shutdown()

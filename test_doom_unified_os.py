@@ -106,7 +106,15 @@ class TestFacadeRouting(OSBase):
 class TestProductionEntryPoint(unittest.TestCase):
 
     def test_flag_off_uses_v8_core_flag_on_uses_cognitive_os(self):
+        import getpass
         import core.commands as commands
+        from core.v14 import local_identity
+        from proactive.config import OWNER_ID
+        # V14.2: production entry requires a trusted local identity (in-memory test enrollment).
+        local_identity.use_local_identity_resolver_for_tests(local_identity.LocalIdentityResolver(
+            enrollment_loader=lambda: {"v": 1, "owner_id": OWNER_ID, "os_user": getpass.getuser()},
+            session_id_factory=lambda: "unified-os-local-session"))
+        self.addCleanup(local_identity.use_local_identity_resolver_for_tests, None)
         fake_os = MagicMock()
         fake_os.handle_text.return_value.text = "from cognitive os"
         with patch.object(commands, "speak") as speak, patch.object(commands, "stop_speaking"), \
@@ -117,7 +125,10 @@ class TestProductionEntryPoint(unittest.TestCase):
             fake_os.handle_text.assert_not_called()
             with patch.dict(os.environ, {"DOOM_COGNITIVE_OS": "1"}):
                 self.assertEqual(commands.submit_user_input("hello", "en", source="voice"), "from cognitive os")
-            fake_os.handle_text.assert_called_once_with("hello", "en", source="voice")
+            # V14.2: the request is scoped to the trusted local identity (not DoomOS env defaults).
+            fake_os.handle_text.assert_called_once_with("hello", "en", source="voice", owner_id=OWNER_ID,
+                                                        session_id="unified-os-local-session")
+            self.assertEqual(v8.call_args.kwargs["identity"].owner_id, OWNER_ID)
             self.assertEqual(v8.call_count, 1)
             self.assertEqual([c.args[0] for c in speak.call_args_list], ["from v8 core", "from cognitive os"])
 

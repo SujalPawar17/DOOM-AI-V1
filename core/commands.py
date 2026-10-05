@@ -10,8 +10,8 @@ def _cognitive_os_enabled() -> bool:
     return os.getenv("DOOM_COGNITIVE_OS", "").strip().lower() in ("1", "true", "yes", "on")
 
 
-def _v8_process(text: str, lang: str, source: str) -> str:
-    return doom_core.process_request(text, lang, context={"input_source": source})
+def _v8_process(text: str, lang: str, source: str, identity=None) -> str:
+    return doom_core.process_request(text, lang, context={"input_source": source}, identity=identity)
 
 
 def submit_user_input(command: str, lang: str = None, *, source: str = "text"):
@@ -21,6 +21,10 @@ def submit_user_input(command: str, lang: str = None, *, source: str = "text"):
     tools, shell, or computer actions. It forwards plain text to
     doom_core.process_request — the existing policy, risk, approval,
     Cost Guard, and routing pipeline.
+
+    V14.2: the identity comes only from the trusted local identity resolver
+    (core.v14.local_identity); without a valid local identity the request fails
+    closed before reaching any pipeline.
     """
     if not command:
         return None
@@ -32,13 +36,20 @@ def submit_user_input(command: str, lang: str = None, *, source: str = "text"):
         lm = get_language_manager()
         lang = lm.detect_language_from_text(text)
     try:
+        from core.v14.local_identity import identity_for_local_request
+        identity, reason = identity_for_local_request(source)
+        if identity is None:
+            response = f"[V14.2] IDENTITY_REQUIRED: {reason}"
+            speak(response, lang=lang)
+            return response
         if _cognitive_os_enabled():
             # V13.1 controlled rollout of the unified cognitive OS (DOOM_COGNITIVE_OS=1):
             # safe V8 fallback only if it fails to initialize; never re-runs a request.
             from core.v13.cognitive_os_rollout import get_rollout
-            response = get_rollout().route(text, lang, source, _v8_process).text
+            response = get_rollout().route(
+                text, lang, source, lambda t, l, s: _v8_process(t, l, s, identity), identity=identity).text
         else:
-            response = _v8_process(text, lang, source)
+            response = _v8_process(text, lang, source, identity)
         speak(response, lang=lang)
         return response
     except Exception as e:

@@ -505,6 +505,14 @@ class TestIdentity(Base):
     def test_38_identity_less_voice_fails_safe(self):
         import core.commands as commands
         from core.tool_registry import tool_registry
+        from core.v14 import local_identity
+        # V14.2: "identity-less" = no trusted local enrollment. Pin that explicitly so the test
+        # does not depend on whether this machine has a real DPAPI enrollment.
+        def not_enrolled():
+            raise local_identity.IdentityRefused("LOCAL_IDENTITY_NOT_ENROLLED")
+        local_identity.use_local_identity_resolver_for_tests(
+            local_identity.LocalIdentityResolver(enrollment_loader=not_enrolled))
+        self.addCleanup(local_identity.use_local_identity_resolver_for_tests, None)
         spoken = []
         with patch.dict(os.environ, {"PROACTIVE_V8_ENABLED": "true", "DOOM_COGNITIVE_OS": ""}), \
                 patch.object(commands, "speak", side_effect=lambda t, lang=None: spoken.append(t)), \
