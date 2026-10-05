@@ -197,8 +197,8 @@ document.addEventListener("DOMContentLoaded", () => {
 
         const step = w / (state.telemetryHistory.cpu.length - 1);
 
-        drawLine(state.telemetryHistory.cpu, "#00f0ff", "rgba(0, 240, 255, 0.15)");
-        drawLine(state.telemetryHistory.ram, "#9d4edd", "rgba(157, 78, 221, 0.15)");
+        drawLine(state.telemetryHistory.cpu, "#00C878", "rgba(0, 200, 120, 0.12)");
+        drawLine(state.telemetryHistory.ram, "#9FB4A8", "rgba(159, 180, 168, 0.10)");
 
         function drawLine(data, strokeColor, fillColor) {
             chartCtx.beginPath();
@@ -222,79 +222,151 @@ document.addEventListener("DOMContentLoaded", () => {
     }
 
     // ─────────────────────────────────────────────────────────────────────────
-    // 4. Holographic Arc Reactor Visualizer (60fps Canvas with Voice Reactivity)
+    // 4. DOOM Core energy centre (V-UI)
+    //    Rings/geometry are static SVG rotated by CSS (compositor only). This
+    //    canvas draws only the emerald centre + a bounded set of particles:
+    //    no shadowBlur (glow is a cached sprite), ~30fps idle / 60fps active,
+    //    paused while the core is off-screen or the tab is hidden, and a single
+    //    static frame under prefers-reduced-motion. Visual state comes from
+    //    #orb-stage[data-core] (set by doom-ui.js from the existing status text).
     // ─────────────────────────────────────────────────────────────────────────
     const coreCanvas = document.getElementById("coreCanvas");
     const coreCtx = coreCanvas ? coreCanvas.getContext("2d") : null;
+    const orbStage = document.getElementById("orb-stage");
     let coreAngle = 0;
 
-    const particles = Array.from({ length: 42 }, () => ({
-        dist: 45 + Math.random() * 55,
-        speed: (Math.random() * 0.02 + 0.005) * (Math.random() > 0.5 ? 1 : -1),
-        size: Math.random() * 2.5 + 1,
-        angle: Math.random() * Math.PI * 2,
-        color: Math.random() > 0.4 ? "#00f0ff" : "#9d4edd"
+    const CORE_RGB = {
+        IDLE: "0, 168, 107", THINKING: "0, 200, 120", PROCESSING: "0, 255, 136",
+        SUCCESS: "57, 255, 154", WARNING: "227, 163, 59", CRITICAL: "229, 72, 77", OFFLINE: "83, 97, 90"
+    };
+    const CORE_PARTICLES = 18; // bounded
+    const particles = Array.from({ length: CORE_PARTICLES }, (_, i) => ({
+        dist: 50 + (i % 3) * 13 + Math.random() * 8,
+        speed: (0.004 + Math.random() * 0.008) * (i % 2 ? 1 : -1),
+        size: 0.9 + Math.random() * 1.1,
+        angle: Math.random() * Math.PI * 2
     }));
+    const CORE_SIZE = 280; // logical units (matches the SVG viewBox)
+    const coreDpr = Math.min(window.devicePixelRatio || 1, 2);
+    if (coreCanvas) { coreCanvas.width = coreCanvas.height = Math.round(CORE_SIZE * coreDpr); }
+    const SEG_COUNT = 6, SEG_R = 108, SEG_LEN = 74 / SEG_R, SEG_STEP = (Math.PI * 2) / SEG_COUNT;
+    let segAngle = 0;
+    const reduceMotionMq = window.matchMedia ? window.matchMedia("(prefers-reduced-motion: reduce)") : null;
+    const glowSprites = {};
 
-    function animateCoreReactor() {
-        if (!coreCtx || !coreCanvas) return;
-        const w = coreCanvas.width;
-        const h = coreCanvas.height;
+    function coreGlowSprite(rgb) {
+        if (glowSprites[rgb]) return glowSprites[rgb];
+        const c = document.createElement("canvas");
+        c.width = c.height = 128;
+        const g = c.getContext("2d");
+        const grad = g.createRadialGradient(64, 64, 4, 64, 64, 64);
+        grad.addColorStop(0, `rgba(${rgb}, 0.85)`);
+        grad.addColorStop(0.35, `rgba(${rgb}, 0.32)`);
+        grad.addColorStop(1, `rgba(${rgb}, 0)`);
+        g.fillStyle = grad;
+        g.fillRect(0, 0, 128, 128);
+        glowSprites[rgb] = c;
+        return c;
+    }
+
+    function coreVisualState() {
+        return (orbStage && orbStage.dataset.core) || "IDLE";
+    }
+
+    function drawCoreFrame(still) {
+        const w = CORE_SIZE;
+        const h = CORE_SIZE;
         const cx = w / 2;
         const cy = h / 2;
+        const visual = coreVisualState();
+        const rgb = CORE_RGB[visual] || CORE_RGB.IDLE;
+        const active = visual === "THINKING" || visual === "PROCESSING";
+        const speaking = state.coreState === "SPEAKING";
 
+        if (!still) coreAngle += active ? 0.03 : 0.012;
+        const amp = speaking ? 9 : (active ? 5 : 2.5);
+        const pulse = still ? 0 : Math.sin(coreAngle * (speaking ? 5 : 2.2)) * amp;
+
+        coreCtx.setTransform(coreDpr, 0, 0, coreDpr, 0, 0);
         coreCtx.clearRect(0, 0, w, h);
-        coreAngle += 0.015;
 
-        let pulseSpeed = 3;
-        let pulseAmp = 6;
-        if (state.coreState === "SPEAKING") {
-            pulseSpeed = 8;
-            pulseAmp = 18;
-        } else if (state.coreState === "EXECUTING") {
-            pulseSpeed = 6;
-            pulseAmp = 12;
-        }
-
-        const pulse = Math.sin(coreAngle * pulseSpeed) * pulseAmp;
-        const radGrad = coreCtx.createRadialGradient(cx, cy, 5, cx, cy, 45 + pulse);
-        
-        if (state.coreState === "SPEAKING") {
-            radGrad.addColorStop(0, "rgba(0, 240, 255, 0.95)");
-            radGrad.addColorStop(0.5, "rgba(0, 255, 157, 0.5)");
-            radGrad.addColorStop(1, "rgba(0, 240, 255, 0)");
-        } else if (state.coreState === "EXECUTING") {
-            radGrad.addColorStop(0, "rgba(0, 255, 157, 0.9)");
-            radGrad.addColorStop(0.5, "rgba(0, 255, 157, 0.4)");
-            radGrad.addColorStop(1, "rgba(0, 255, 157, 0)");
-        } else {
-            radGrad.addColorStop(0, "rgba(0, 240, 255, 0.85)");
-            radGrad.addColorStop(0.5, "rgba(157, 78, 221, 0.35)");
-            radGrad.addColorStop(1, "rgba(0, 240, 255, 0)");
-        }
-        
-        coreCtx.fillStyle = radGrad;
+        // Mechanical segment ring (drawn here so the SVG layers can stay static at idle)
+        if (!still) segAngle -= active ? 0.012 : (visual === "WARNING" ? 0.004 : 0.0018);
+        coreCtx.lineWidth = 7;
+        coreCtx.strokeStyle = "#303833";
         coreCtx.beginPath();
-        coreCtx.arc(cx, cy, 50 + pulse, 0, Math.PI * 2);
+        for (let i = 0; i < SEG_COUNT; i++) {
+            const a0 = segAngle + i * SEG_STEP;
+            coreCtx.moveTo(cx + Math.cos(a0) * SEG_R, cy + Math.sin(a0) * SEG_R);
+            coreCtx.arc(cx, cy, SEG_R, a0, a0 + SEG_LEN);
+        }
+        coreCtx.stroke();
+        coreCtx.lineWidth = 2;
+        coreCtx.strokeStyle = `rgba(${rgb}, 0.95)`;
+        coreCtx.beginPath();
+        for (let i = 0; i < SEG_COUNT; i++) {
+            const a0 = segAngle + i * SEG_STEP;
+            coreCtx.moveTo(cx + Math.cos(a0) * SEG_R, cy + Math.sin(a0) * SEG_R);
+            coreCtx.arc(cx, cy, SEG_R, a0, a0 + 20 / SEG_R);
+        }
+        coreCtx.stroke();
+
+        const r = 64 + pulse;
+        coreCtx.drawImage(coreGlowSprite(rgb), cx - r, cy - r, r * 2, r * 2);
+
+        coreCtx.beginPath();
+        coreCtx.arc(cx, cy, 27, 0, Math.PI * 2);
+        coreCtx.fillStyle = "#06120D";
+        coreCtx.fill();
+        coreCtx.lineWidth = 2;
+        coreCtx.strokeStyle = `rgba(${rgb}, 0.9)`;
+        coreCtx.stroke();
+
+        coreCtx.beginPath();
+        coreCtx.arc(cx, cy, 10 + pulse * 0.35, 0, Math.PI * 2);
+        coreCtx.fillStyle = `rgba(${rgb}, 0.92)`;
         coreCtx.fill();
 
-        particles.forEach(p => {
-            p.angle += p.speed * (state.coreState === "SPEAKING" ? 2.5 : 1);
+        const mult = speaking ? 2.2 : (active ? 1.6 : 1);
+        coreCtx.beginPath();
+        for (const p of particles) {
+            if (!still) p.angle += p.speed * mult;
             const px = cx + Math.cos(p.angle) * p.dist;
             const py = cy + Math.sin(p.angle) * p.dist;
-
-            coreCtx.fillStyle = p.color;
-            coreCtx.shadowColor = p.color;
-            coreCtx.shadowBlur = 6;
-            coreCtx.beginPath();
+            coreCtx.moveTo(px + p.size, py);
             coreCtx.arc(px, py, p.size, 0, Math.PI * 2);
-            coreCtx.fill();
-        });
-        coreCtx.shadowBlur = 0;
+        }
+        coreCtx.fillStyle = `rgba(${rgb}, 0.7)`;
+        coreCtx.fill();
+    }
 
+    let coreLastDraw = 0;
+    let coreStillKey = "";
+    function animateCoreReactor(ts) {
+        if (!coreCtx || !coreCanvas) return;
+        const paused = document.hidden || (orbStage && orbStage.dataset.paused === "1");
+        const still = !!(reduceMotionMq && reduceMotionMq.matches);
+
+        if (paused || still) {
+            if (!paused) {
+                const key = coreVisualState() + "|" + state.coreState;
+                if (key !== coreStillKey) { coreStillKey = key; drawCoreFrame(true); }
+            }
+            setTimeout(() => requestAnimationFrame(animateCoreReactor), 250);
+            return;
+        }
+        coreStillKey = "";
+
+        const visual = coreVisualState();
+        const busy = visual === "THINKING" || visual === "PROCESSING" || state.coreState === "SPEAKING";
+        const interval = busy ? 15 : 32; // ~60fps active, ~30fps idle
+        if (!ts || ts - coreLastDraw >= interval) {
+            coreLastDraw = ts || 0;
+            drawCoreFrame(false);
+        }
         requestAnimationFrame(animateCoreReactor);
     }
-    animateCoreReactor();
+    requestAnimationFrame(animateCoreReactor);
 
     // ─────────────────────────────────────────────────────────────────────────
     // 5. Ambient Cyberpunk Music DJ (Dual Engine: Streaming + Web Audio Synth)
@@ -1991,7 +2063,7 @@ document.addEventListener("DOMContentLoaded", () => {
                             <button class="btn-code-action" onclick="agentRunTerminal(this,${JSON.stringify(cb.code)})">⚡ Run</button>
                         </div>
                     </div>
-                    <pre style="margin:0;padding:0.65rem;font-size:0.74rem;font-family:var(--font-mono);overflow-x:auto;background:rgba(0,0,0,0.45);color:#a5f3fc;white-space:pre-wrap;">${escapeHtml(cb.code)}</pre>
+                    <pre style="margin:0;padding:0.65rem;font-size:0.74rem;font-family:var(--font-mono);overflow-x:auto;background:rgba(0,0,0,0.45);color:#9CF0C4;white-space:pre-wrap;">${escapeHtml(cb.code)}</pre>
                 </div>`).join("");
             bodyHtml = escapeHtml(plainText) + codeHtml;
         } else {
@@ -2060,7 +2132,7 @@ document.addEventListener("DOMContentLoaded", () => {
                             <button class="btn-code-action btn-run-term" onclick="agentRunTerminal(this, ${JSON.stringify(cb.code)})">⚡ Run</button>
                         </div>
                     </div>
-                    <pre style="margin:0; padding:0.65rem; font-size:0.74rem; font-family:var(--font-mono); overflow-x:auto; background:rgba(0,0,0,0.45); color:#a5f3fc; white-space:pre-wrap;">${escapeHtml(cb.code)}</pre>
+                    <pre style="margin:0; padding:0.65rem; font-size:0.74rem; font-family:var(--font-mono); overflow-x:auto; background:rgba(0,0,0,0.45); color:#9CF0C4; white-space:pre-wrap;">${escapeHtml(cb.code)}</pre>
                 </div>`).join("");
         }
 
@@ -2222,7 +2294,7 @@ document.addEventListener("DOMContentLoaded", () => {
             btn.textContent = data.success ? "✓ Done!" : "⚠ Error";
             if (data.output) {
                 const outDiv = document.createElement("div");
-                outDiv.style.cssText = "font-family:var(--font-mono); font-size:0.72rem; color:#a5f3fc; background:rgba(0,0,0,0.4); padding:0.4rem 0.65rem; border-radius:4px; margin-top:0.4rem; white-space:pre-wrap;";
+                outDiv.style.cssText = "font-family:var(--font-mono); font-size:0.72rem; color:#9CF0C4; background:rgba(0,0,0,0.4); padding:0.4rem 0.65rem; border-radius:4px; margin-top:0.4rem; white-space:pre-wrap;";
                 outDiv.textContent = data.output;
                 btn.closest(".agent-code-box").appendChild(outDiv);
             }
@@ -2372,7 +2444,7 @@ document.addEventListener("DOMContentLoaded", () => {
             const intelList = document.getElementById("cc-intelligence-list");
             if (intelList && intelData.providers) {
                 intelList.innerHTML = intelData.providers.map(p => {
-                    const dotColors = { groq: 'var(--cyan)', openai: 'var(--green)', bedrock_claude: 'var(--purple)', gemini: 'var(--amber)', ollama: '#94a3b8', fallback: 'var(--text-muted)' };
+                    const dotColors = { groq: 'var(--cyan)', openai: 'var(--green)', bedrock_claude: 'var(--purple)', gemini: 'var(--amber)', ollama: '#8B9A91', fallback: 'var(--text-muted)' };
                     const dotColor = dotColors[p.provider_id] || 'var(--text-muted)';
                     return `<div class="intelligence-card ${p.is_available ? 'active-provider' : ''}">
                         <span class="intel-dot" style="background:${dotColor}"></span>

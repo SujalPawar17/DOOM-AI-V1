@@ -5,13 +5,16 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>DOOM V3 — Personal AI Operating System</title>
     <meta name="description" content="DOOM V3 — Autonomous Personal AI Operating System by Sujal">
-    <link rel="stylesheet" href="/css/style.css?v=3.4">
+    <meta name="color-scheme" content="dark">
+    <meta name="theme-color" content="#030706">
+    <link rel="stylesheet" href="/css/style.css?v=4.0">
+    <link rel="stylesheet" href="/css/doom-theme.css?v=1.0">
     <style>
-        :root { --bg-void: #050b14; --text-primary: #e2eaf5; }
+        :root { --bg-void: #030706; --text-primary: #E8F2EC; }
         html, body {
-            background-color: #050b14 !important;
-            color: #e2eaf5 !important;
-            font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+            background-color: #030706 !important;
+            color: #E8F2EC !important;
+            font-family: 'Segoe UI Variable Text', 'Segoe UI', system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
             margin: 0;
             padding: 0;
             min-height: 100vh;
@@ -25,8 +28,9 @@
     <div class="bg-glow bg-glow-purple" aria-hidden="true"></div>
 
     <!-- SENTINEL ALERT BANNER -->
-    <div class="sentinel-banner" id="sentinel-banner" role="alert" style="display:none">
+    <div class="sentinel-banner" id="sentinel-banner" role="alert" data-severity="info" style="display:none">
         <div class="sentinel-inner">
+            <span class="sentinel-sev" id="sentinel-sev">INFO</span>
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10.29 3.86L1.82 18a2 2 0 001.71 3h16.94a2 2 0 001.71-3L13.71 3.86a2 2 0 00-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
             <span id="sentinel-msg">System alert.</span>
         </div>
@@ -43,7 +47,7 @@
             <div class="header-brand">
                 <div class="brand-orb" aria-hidden="true">
                     <div class="brand-orb-pulse"></div>
-                    <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><polygon points="12 2 22 8.5 22 15.5 12 22 2 15.5 2 8.5"/></svg>
+                    <svg class="brand-emblem" width="26" height="26" viewBox="0 0 32 32" fill="none"><circle cx="16" cy="16" r="14.5" stroke="currentColor" stroke-opacity=".35" stroke-dasharray="2.2 1.6"/><circle cx="16" cy="16" r="10.5" stroke="currentColor" stroke-opacity=".7"/><path d="M16 7.5l7.4 12.8H8.6z" stroke="currentColor" stroke-opacity=".45" stroke-width=".9"/><circle cx="16" cy="16" r="3.6" fill="currentColor"/></svg>
                 </div>
                 <div class="brand-text">
                     <span class="brand-name">DOOM</span>
@@ -102,6 +106,17 @@
             </div>
         </header>
 
+        <!-- Telemetry bar (V-UI): mirrors existing status elements; status words only, never secrets -->
+        <div class="doom-telemetry" id="doom-telemetry" role="status" aria-label="DOOM telemetry">
+            <span class="tm-chip" id="tm-link" data-tone="ok"><span class="tm-led" aria-hidden="true"></span><span class="tm-key">LINK</span><span class="tm-val" id="tm-link-val">ONLINE</span></span>
+            <span class="tm-chip" id="tm-core" data-tone="ok"><span class="tm-led" aria-hidden="true"></span><span class="tm-key">COGNITIVE CORE</span><span class="tm-val" id="tm-core-val">IDLE</span></span>
+            <span class="tm-chip" id="tm-voice" data-tone="ok"><span class="tm-led" aria-hidden="true"></span><span class="tm-key">VOICE</span><span class="tm-val" id="tm-voice-val">ON</span></span>
+            <span class="tm-chip" id="tm-listen" data-tone="ok"><span class="tm-led" aria-hidden="true"></span><span class="tm-key">LISTEN</span><span class="tm-val" id="tm-listen-val">ON</span></span>
+            <span class="tm-chip" id="tm-identity" data-tone="warn"><span class="tm-led" aria-hidden="true"></span><span class="tm-key">IDENTITY</span><span class="tm-val" id="tm-identity-val">ASK LOCKED</span></span>
+            <span class="tm-spacer" aria-hidden="true"></span>
+            <span class="tm-chip tm-chip-quiet" id="tm-health"><span class="tm-key">SYS</span><span class="tm-val" id="tm-health-val">--</span></span>
+        </div>
+
         <!-- ═══════════════════════════════════════════
              VIEWS CONTAINER
         ═══════════════════════════════════════════ -->
@@ -115,6 +130,7 @@
 
                     <!-- Greeting -->
                     <div class="home-greeting">
+                        <div class="greeting-eyebrow" aria-hidden="true"><span class="ge-rule"></span>COMMAND INTERFACE<span class="ge-rule"></span></div>
                         <h2 class="greeting-title" id="home-greeting-text">Good afternoon, Boss.</h2>
                         <p class="greeting-sub" id="home-sub-greeting">DOOM Personal AI OS — Standing by</p>
                     </div>
@@ -122,10 +138,34 @@
                     <!-- Orb -->
                     <div class="orb-stage" id="orb-stage">
                         <div class="orb-container" id="orb-container">
+                            <!-- DOOM Core (V-UI): static SVG layers, each rotated by a compositor-only CSS transform -->
+                            <div class="doom-core" aria-hidden="true">
+                                <svg class="dc-layer dc-bezel" viewBox="0 0 280 280" aria-hidden="true" focusable="false">
+                                    <circle cx="140" cy="140" r="134" class="dc-metal" stroke-width="6"/>
+                                    <circle cx="140" cy="140" r="137.5" class="dc-edge" stroke-width="1"/>
+                                    <circle cx="140" cy="140" r="130.5" class="dc-edge" stroke-width="1"/>
+                                </svg>
+                                <svg class="dc-layer dc-ticks" viewBox="0 0 280 280" aria-hidden="true" focusable="false">
+                                    <circle cx="140" cy="140" r="124" class="dc-tick" stroke-width="5" stroke-dasharray="1.6 11.38"/>
+                                    <circle cx="140" cy="140" r="124" class="dc-tick-major" stroke-width="8" stroke-dasharray="2.4 62.5"/>
+                                </svg>
+                                <svg class="dc-layer dc-arcane" viewBox="0 0 280 280" aria-hidden="true" focusable="false">
+                                    <circle cx="140" cy="140" r="92" class="dc-thin"/>
+                                    <path class="dc-thin" d="M140 48 L219.7 186 L60.3 186 Z"/>
+                                    <path class="dc-thin" d="M140 232 L60.3 94 L219.7 94 Z"/>
+                                    <circle cx="140" cy="48" r="3" class="dc-node"/>
+                                    <circle cx="219.7" cy="186" r="3" class="dc-node"/>
+                                    <circle cx="60.3" cy="186" r="3" class="dc-node"/>
+                                </svg>
+                                <svg class="dc-layer dc-inner" viewBox="0 0 280 280" aria-hidden="true" focusable="false">
+                                    <circle cx="140" cy="140" r="70" class="dc-metal" stroke-width="3"/>
+                                    <circle cx="140" cy="140" r="70" class="dc-seg-lit" stroke-width="1.2" stroke-dasharray="8 14"/>
+                                </svg>
+                            </div>
                             <div class="orb-ring orb-ring-outer"></div>
                             <div class="orb-ring orb-ring-mid"></div>
                             <div class="orb-ring orb-ring-inner"></div>
-                            <canvas id="coreCanvas" width="200" height="200" class="orb-canvas"></canvas>
+                            <canvas id="coreCanvas" width="280" height="280" class="orb-canvas" aria-hidden="true"></canvas>
                             <div class="orb-labels">
                                 <div class="orb-state-label" id="core-state-text">DOOM ONLINE</div>
                                 <div class="orb-state-sub" id="core-sub-text">Awaiting command</div>
@@ -140,6 +180,8 @@
                                 <button type="button" class="cmd-mic-btn" id="btn-mic" aria-label="Voice input" title="Speak to DOOM">
                                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 1a3 3 0 00-3 3v8a3 3 0 006 0V4a3 3 0 00-3-3z"/><path d="M19 10v2a7 7 0 01-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg>
                                 </button>
+                                <span class="doom-voice-wave" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>
+                                <span class="cmd-prompt" aria-hidden="true">&gt;</span>
                                 <input
                                     type="text"
                                     id="command-input"
@@ -785,6 +827,7 @@
     </div>
 
     <script src="/js/csrf_fetch.js?v=14.1"></script>
-    <script src="/js/app.js?v=3.7"></script>
+    <script src="/js/app.js?v=4.0"></script>
+    <script src="/js/doom-ui.js?v=1.0"></script>
 </body>
 </html>

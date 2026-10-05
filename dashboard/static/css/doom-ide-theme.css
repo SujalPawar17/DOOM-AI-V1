@@ -1,0 +1,34 @@
+/* ==========================================================================
+   DOOM — Workspace IDE skin (V-UI). Presentation only.
+   The IDE page (/ide) is served by dashboard/server.py and is not modified;
+   doom-ui.js links this sheet into the same-origin Workspace iframe.
+   ========================================================================== */
+html, body { background: #030706; color: #E8F2EC; font-family: 'Segoe UI Variable Text', 'Segoe UI', system-ui, sans-serif; }
+.ide-toolbar { background: linear-gradient(180deg, #111A16, #0A110E); border-bottom: 1px solid rgba(197, 211, 202, 0.09); }
+.ide-brand { color: #00C878; font-family: 'Cascadia Mono', Consolas, monospace; letter-spacing: 0.24em; opacity: 1; }
+.ide-file-name { background: #070C0A; border: 1px solid rgba(197, 211, 202, 0.12); border-radius: 3px; color: #C5D3CA; font-family: 'Cascadia Mono', Consolas, monospace; }
+.ide-file-name:focus { outline: none; border-color: rgba(0, 200, 120, 0.6); box-shadow: 0 0 0 1px rgba(0, 200, 120, 0.25); }
+.ide-btn { border-radius: 3px; border: 1px solid rgba(197, 211, 202, 0.14); background: linear-gradient(180deg, #242B27, #1A211E); color: #C5D3CA; }
+.ide-btn:hover { border-color: rgba(0, 200, 120, 0.45); background: linear-gradient(180deg, #303833, #242B27); color: #E8F2EC; }
+.ide-btn.run-btn { border-color: rgba(0, 200, 120, 0.55); background: linear-gradient(180deg, #087A4B, #075B3A); color: #EFFFF6; }
+.ide-btn.run-btn:hover { border-color: #00C878; background: linear-gradient(180deg, #099158, #087A4B); }
+.ide-btn.clear-btn { border-color: rgba(229, 72, 77, 0.4); color: #F08A8D; }
+.ide-btn:focus-visible, .sidebar-file:focus-visible { outline: none; box-shadow: 0 0 0 2px #030706, 0 0 0 4px #00C878; }
+.ide-sidebar { background: #070D0A; border-right: 1px solid rgba(197, 211, 202, 0.07); }
+.sidebar-section-title { color: #7F8E86; font-family: 'Cascadia Mono', Consolas, monospace; letter-spacing: 0.2em; border-bottom-color: rgba(197, 211, 202, 0.06); }
+.sidebar-file { color: #8B9A91; border-radius: 2px; }
+.sidebar-file:hover { background: rgba(232, 242, 236, 0.04); color: #E8F2EC; }
+.sidebar-file.active { background: rgba(0, 200, 120, 0.1); color: #00C878; box-shadow: inset 2px 0 0 #00C878; }
+#editor { background: #050A08; color: #E8F2EC; caret-color: #00FF88; }
+#editor::selection { background: rgba(0, 200, 120, 0.28); }
+.line-numbers { background: #050A08; color: #7F8E86; border-right-color: rgba(197, 211, 202, 0.06); }
+.ide-output-panel { background: #030706; border-top: 1px solid rgba(197, 211, 202, 0.09); }
+.output-header { border-bottom-color: rgba(197, 211, 202, 0.06); }
+.output-header-label { color: #7F8E86; font-family: 'Cascadia Mono', Consolas, monospace; letter-spacing: 0.2em; }
+.output-status { color: #39FF9A; }
+#output-console { color: #C5D3CA; }
+.output-line-ok { color: #39FF9A; } .output-line-err { color: #E5484D; } .output-line-info { color: #00C878; }
+.status-bar { background: #030706; border-top-color: rgba(197, 211, 202, 0.06); color: #7F8E86; }
+.status-dot { background: #00C878; }
+::-webkit-scrollbar { width: 6px; height: 6px; }
+::-webkit-scrollbar-thumb { background: #242B27; border-radius: 2px; }
