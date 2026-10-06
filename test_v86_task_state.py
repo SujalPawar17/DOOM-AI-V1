@@ -18,6 +18,7 @@ from orchestration.goal.plan_validator import build_goal_plan
 from orchestration.recovery.engine import reset_recovery_attempts_for_tests
 from orchestration.recovery.planner import propose_recovery
 from orchestration.task.engine import force_transition_for_tests, start_task, task_result
+from orchestration.task.ledger import reset_ledger_for_tests, use_memory_ledger_for_tests
 from orchestration.task.errors import (
     InvalidTaskPlan,
     InvalidTaskTransition,
@@ -80,6 +81,11 @@ class _Spy:
 
 class TestV86TaskState(unittest.TestCase):
     def setUp(self):
+        # In-process only: never the live PostgreSQL V8 ledger (.env may enable it via
+        # load_dotenv). Same isolation as test_v87_task_ledger.py.
+        os.environ["PROACTIVE_V8_LEDGER_ENABLED"] = "false"
+        reset_ledger_for_tests()
+        self.ledger = use_memory_ledger_for_tests()
         _v8_off()
         reset_task_registry_for_tests()
         reset_execution_ledger_for_tests()
@@ -90,6 +96,8 @@ class TestV86TaskState(unittest.TestCase):
         reset_task_registry_for_tests()
         reset_execution_ledger_for_tests()
         reset_recovery_attempts_for_tests()
+        reset_ledger_for_tests()
+        os.environ["PROACTIVE_V8_LEDGER_ENABLED"] = "false"
 
     def test_create_valid_and_reject_invalid(self):
         _v8_on()

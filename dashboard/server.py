@@ -720,6 +720,76 @@ async def v8_authorize_plan(request: Request):
     }
 
 
+# --- V14.3.2 canonical approvals: the dashboard is the only approving channel ---------------------
+# /api/v14/* is behind the V14.1 boundary (Origin + owner session + CSRF on mutations). Owner and
+# approver session come ONLY from the authenticated session; the body is never read. Nothing is
+# executed here: approving returns a status, and the single-use grant never leaves the server.
+
+def _v143_status_http(status) -> int:
+    value = getattr(status, "value", str(status))
+    if value == "APPROVALS_DISABLED" or value.startswith("APPROVAL_STORE_"):
+        return 503
+    if value == "APPROVAL_NOT_FOUND":
+        return 404
+    if value == "APPROVAL_CHANNEL_NOT_ALLOWED":
+        return 403
+    return 409
+
+
+def _v143_owner(request: Request):
+    sess = session_of(request)
+    owner = str(sess.get("owner_id") or "")
+    session_hash = str(sess.get("session_id_hash") or "")
+    if not owner or not session_hash:
+        return None, None, JSONResponse({"ok": False, "error": "IDENTITY_REQUIRED"}, status_code=401)
+    return owner, session_hash, None
+
+
+@app.get("/api/v14/approvals")
+async def v143_list_approvals(request: Request):
+    from core.v14.approvals import ApprovalStatus, get_approval_store
+    owner, _session, err = _v143_owner(request)
+    if err:
+        return err
+    store, status = get_approval_store()
+    if store is None:
+        return {"ok": status is ApprovalStatus.DISABLED, "enabled": False, "approvals": [], "status": status.value}
+    views, status = store.pending_views(owner)
+    if status is not ApprovalStatus.OK:
+        return JSONResponse({"ok": False, "error": status.value}, status_code=_v143_status_http(status))
+    return {"ok": True, "enabled": True, "approvals": views}
+
+
+async def _v143_decide(request: Request, approval_id: str, decision: str):
+    from core.v14.approvals import ApprovalStatus, get_approval_store
+    owner, session_hash, err = _v143_owner(request)
+    if err:
+        return err
+    store, status = get_approval_store()
+    if store is None:
+        return JSONResponse({"ok": False, "error": status.value}, status_code=_v143_status_http(status))
+    aid = str(approval_id or "")[:64]
+    if decision == "approve":
+        grant, status = store.approve(aid, owner, approver_channel="dashboard", approver_session_id=session_hash)
+        del grant  # V14.3.2: execution is a later phase; the grant never leaves this process
+    else:
+        status = store.reject(aid, owner, approver_channel="dashboard", approver_session_id=session_hash)
+    if status is not ApprovalStatus.OK:
+        return JSONResponse({"ok": False, "error": status.value}, status_code=_v143_status_http(status))
+    return {"ok": True, "approval_id": aid, "status": "APPROVED" if decision == "approve" else "REJECTED",
+            "executed": False}
+
+
+@app.post("/api/v14/approvals/{approval_id}/approve")
+async def v143_approve(request: Request, approval_id: str):
+    return await _v143_decide(request, approval_id, "approve")
+
+
+@app.post("/api/v14/approvals/{approval_id}/reject")
+async def v143_reject(request: Request, approval_id: str):
+    return await _v143_decide(request, approval_id, "reject")
+
+
 @app.get("/api/proactive/session")
 async def ask_session_get(request: Request):
     from dashboard.ask_session import require_ask_session

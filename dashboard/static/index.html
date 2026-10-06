@@ -236,6 +236,16 @@
                             </div>
                         </div>
 
+                        <!-- V14.3.2: pending canonical approvals (dashboard is the only approving channel) -->
+                        <section class="v143-approvals" id="v143-approvals" hidden aria-labelledby="v143-approvals-title">
+                            <div class="v143-head">
+                                <span class="v143-title" id="v143-approvals-title">Pending approvals</span>
+                                <span class="v143-count" id="v143-count"></span>
+                            </div>
+                            <div class="v143-status" id="v143-status" role="status" aria-live="polite"></div>
+                            <ul class="v143-list" id="v143-list"></ul>
+                        </section>
+
                         <!-- Quick Actions -->
                         <div class="quick-actions">
                             <span class="quick-label">Quick:</span>
@@ -829,5 +839,6 @@
     <script src="/js/csrf_fetch.js?v=14.1"></script>
     <script src="/js/app.js?v=4.0"></script>
     <script src="/js/doom-ui.js?v=1.0"></script>
+    <script src="/js/doom-approvals.js?v=1.0"></script>
 </body>
 </html>

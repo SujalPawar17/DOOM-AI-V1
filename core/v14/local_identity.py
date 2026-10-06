@@ -28,7 +28,7 @@ import threading
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
-from typing import Callable, Dict, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 from core.v14 import security_audit
 
@@ -143,6 +143,57 @@ class _Session:
     revoked: bool = False
 
 
+# --- V14.3.2: read-only origin description + session observers (additive) ----------------------
+
+@dataclass(frozen=True)
+class OriginSession:
+    """Public, non-secret description of a local session. Carries no grant, ticket, key or
+    enrollment payload — only what an approval needs to re-validate its origin."""
+    owner_id: str
+    channel: str
+    session_id: str
+    enrollment_id: str
+    expires_at: float
+    revoked: bool = False
+
+
+SessionObserver = Callable[[str, OriginSession], None]
+_OBSERVERS: List[SessionObserver] = []
+_OBSERVERS_LOCK = threading.Lock()
+
+
+def add_session_observer(observer: SessionObserver) -> None:
+    """Be told when a local session opens or is revoked ("opened" / "revoked"). Observers
+    must not raise; failures are swallowed so identity resolution never depends on them."""
+    with _OBSERVERS_LOCK:
+        if observer not in _OBSERVERS:
+            _OBSERVERS.append(observer)
+
+
+def remove_session_observer(observer: SessionObserver) -> None:
+    with _OBSERVERS_LOCK:
+        if observer in _OBSERVERS:
+            _OBSERVERS.remove(observer)
+
+
+def _describe(session: "_Session") -> OriginSession:
+    return OriginSession(session.owner_id, session.channel, session.session_id, session.enrollment_id,
+                         float(session.expires_at), bool(session.revoked))
+
+
+def _notify(event: str, session: "_Session") -> None:
+    with _OBSERVERS_LOCK:
+        observers = list(_OBSERVERS)
+    if not observers:
+        return
+    info = _describe(session)
+    for observer in observers:
+        try:
+            observer(event, info)
+        except Exception:
+            security_audit.record("LOCAL_IDENTITY", "DENY", "OBSERVER_ERROR", session_event=event)
+
+
 class LocalIdentityResolver:
     """The single canonical resolution path for voice / console identity."""
 
@@ -189,6 +240,7 @@ class LocalIdentityResolver:
             while len(self._sessions) > MAX_SESSIONS:
                 self._sessions.popitem(last=False)
         security_audit.record("LOCAL_IDENTITY", "ALLOW", "SESSION_OPENED", channel=channel)
+        _notify("opened", session)
         return LocalGrant(f"{session.session_id}.{self._sign(session)}")
 
     def _check_enrollment(self, session: _Session) -> None:
@@ -206,12 +258,14 @@ class LocalIdentityResolver:
         except IdentityRefused as exc:
             session.revoked = True
             security_audit.record("LOCAL_IDENTITY", "DENY", str(exc), channel=session.channel, phase="revocation_check")
+            _notify("revoked", session)
             raise
         if (str(enrollment.get("enrollment_id") or "") != session.enrollment_id
                 or str(enrollment.get("owner_id") or "") != session.owner_id
                 or session.owner_id != _configured_owner()):
             session.revoked = True
             security_audit.record("LOCAL_IDENTITY", "DENY", "ENROLLMENT_CHANGED", channel=session.channel)
+            _notify("revoked", session)
             raise IdentityRefused("ENROLLMENT_CHANGED")
         session.enrollment_fp = fp  # same enrollment, re-validated (e.g. identical blob rewritten)
 
@@ -260,9 +314,18 @@ class LocalIdentityResolver:
 
     def revoke_all(self) -> None:
         with self._lock:
+            revoked = [s for s in self._sessions.values() if not s.revoked]
             for s in self._sessions.values():
                 s.revoked = True
             self._tickets.clear()
+        for s in revoked:
+            _notify("revoked", s)
+
+    def session_status(self, session_id: str) -> Optional[OriginSession]:
+        """V14.3.2: read-only description of a session held by THIS process, or None."""
+        with self._lock:
+            session = self._sessions.get(str(session_id or ""))
+            return _describe(session) if session is not None else None
 
     def state_sizes(self) -> Tuple[int, int]:
         with self._lock:
@@ -334,6 +397,60 @@ def use_local_identity_resolver_for_tests(resolver: Optional[LocalIdentityResolv
     reset_local_identity()
     with _LOCK:
         _RESOLVER = resolver
+
+
+# --- V14.3.2: origin verification for cross-channel approvals -----------------------------------
+
+OriginLookup = Callable[[str], Optional[OriginSession]]
+
+
+def verify_origin(owner_id: str, channel: str, session_id: str, enrollment_id: str, *,
+                  session_lookup: Optional[OriginLookup] = None,
+                  enrollment_loader: Optional[Callable[[], Dict[str, object]]] = None,
+                  clock: Callable[[], float] = time.time) -> Tuple[bool, str]:
+    """Is a stored approval origin still the owner's live, enrolled local session?
+
+    Re-reads the CURRENT enrollment through the canonical DPAPI loader (no second identity
+    system): missing / corrupt / other-OS-user / re-enrolled / owner-changed all fail. The
+    session must be live: first this process's resolver, otherwise ``session_lookup`` (the
+    cross-process origin registry). Unknown sessions fail closed. Returns (ok, reason_code)."""
+    if channel not in CHANNELS:
+        return False, "CHANNEL_NOT_LOCAL"
+    for value in (owner_id, session_id, enrollment_id):
+        if type(value) is not str or not value or "\x00" in value or len(value) > 128:
+            return False, "ORIGIN_INCOMPLETE"
+    try:
+        enrollment = (enrollment_loader or load_enrollment)()
+    except IdentityRefused as exc:
+        return False, str(exc) or "LOCAL_IDENTITY_UNREADABLE"
+    except Exception:
+        return False, "LOCAL_IDENTITY_UNREADABLE"
+    configured = _configured_owner()
+    enrolled_owner = str(enrollment.get("owner_id") or "")
+    if not configured or enrolled_owner != configured or owner_id != configured:
+        return False, "OWNER_MISMATCH"
+    current = str(enrollment.get("enrollment_id") or "")
+    if not current or not hmac.compare_digest(current, enrollment_id):
+        return False, "ENROLLMENT_CHANGED"
+    with _LOCK:
+        resolver = _RESOLVER
+    status = resolver.session_status(session_id) if resolver is not None else None
+    if status is None and session_lookup is not None:
+        try:
+            status = session_lookup(session_id)
+        except Exception:
+            return False, "SESSION_LOOKUP_FAILED"
+    if status is None:
+        return False, "SESSION_UNKNOWN"
+    if status.revoked:
+        return False, "SESSION_REVOKED"
+    if status.expires_at <= clock():
+        return False, "SESSION_EXPIRED"
+    if (status.owner_id, status.channel, status.session_id) != (owner_id, channel, session_id):
+        return False, "SESSION_MISMATCH"
+    if not hmac.compare_digest(str(status.enrollment_id or ""), enrollment_id):
+        return False, "ENROLLMENT_CHANGED"
+    return True, "OK"
 
 
 # --- owner CLI ----------------------------------------------------------------------------------

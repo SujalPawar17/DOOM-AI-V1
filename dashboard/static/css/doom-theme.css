@@ -565,3 +565,39 @@ input[type="text"], input[type="search"], textarea, select { accent-color: var(-
 /* Honour the [hidden] attribute that app.js toggles (style.css `display:flex` on
    .v8-cs-bind overrode it, so the window picker showed before a session existed). */
 .v8-cs-bind[hidden], .v8-ask-approval[hidden], .v8-cs-start[hidden], .v8-cs-stop[hidden] { display: none !important; }
+
+/* ─────────────────────────────────────────────────────────────────────────
+   V14.3.2 — pending approvals (existing tokens only; amber rail = needs a decision)
+───────────────────────────────────────────────────────────────────────── */
+.v143-approvals[hidden] { display: none !important; }
+.v143-approvals {
+    margin-top: 8px;
+    padding: 10px 12px 10px 14px;
+    border: 1px solid rgba(227, 163, 59, 0.4);
+    border-left: 4px solid var(--doom-amber);
+    border-radius: var(--radius-md);
+    background: linear-gradient(180deg, rgba(227, 163, 59, 0.06), rgba(227, 163, 59, 0.015)), var(--doom-surface-1);
+}
+.v143-head { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+.v143-title { font-family: var(--font-mono); font-size: 0.66rem; letter-spacing: 0.16em; text-transform: uppercase; color: var(--doom-amber); }
+.v143-count { font-family: var(--font-mono); font-size: 0.64rem; color: var(--doom-text-1); border: 1px solid rgba(227, 163, 59, 0.45); border-radius: 2px; padding: 0 6px; }
+.v143-count:empty { display: none; }
+.v143-status { font-size: 0.74rem; color: var(--doom-text-2); min-height: 0; }
+.v143-status:not(:empty) { margin-bottom: 6px; }
+.v143-status[data-tone="warn"] { color: var(--doom-amber); }
+.v143-status[data-tone="ok"] { color: var(--doom-electric-hi); }
+.v143-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.v143-item {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    padding: 8px 10px; border: 1px solid var(--panel-edge); border-radius: var(--radius-sm);
+    background: var(--panel-bg);
+}
+.v143-item.is-expired { opacity: 0.6; }
+.v143-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1 1 240px; }
+.v143-summary { color: var(--doom-text-1); font-size: 0.84rem; overflow-wrap: anywhere; }
+.v143-meta { font-family: var(--font-mono); font-size: 0.62rem; letter-spacing: 0.06em; color: var(--doom-text-3); overflow-wrap: anywhere; }
+.v143-actions { display: flex; gap: 6px; flex-shrink: 0; }
+.v143-approve, .v143-reject { border-radius: var(--radius-sm); padding: 6px 12px; font-family: var(--font-display); font-size: 0.74rem; letter-spacing: 0.06em; cursor: pointer; }
+.v143-approve { border: 1px solid rgba(0, 200, 120, 0.55); background: linear-gradient(180deg, var(--doom-emerald-d3), var(--doom-emerald-d2)); color: #EFFFF6; }
+.v143-reject { border: 1px solid rgba(197, 211, 202, 0.14); background: linear-gradient(180deg, var(--doom-metal-2), var(--doom-metal-1)); color: var(--doom-text-2); }
+.v143-approve:disabled, .v143-reject:disabled { opacity: 0.45; cursor: not-allowed; }
