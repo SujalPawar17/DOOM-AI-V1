@@ -38,7 +38,7 @@ subject is what executes; nothing is ever re-planned after approval.
 
 ## 2. Lineage and frozen checkpoints
 
-Branch history (current branch `DOOM-V14-2`; no upstream configured; nothing pushed):
+Branch history (current branch `DOOM-V14-2`; no upstream configured; local tags only, nothing pushed):
 
 | Version | Commit | Notes |
 |---|---|---|
@@ -54,9 +54,9 @@ Branch history (current branch `DOOM-V14-2`; no upstream configured; nothing pus
 | V14.2 | `54cec0c` trusted local identity freeze | frozen |
 | V14.3.2 | `bf0e9f7` canonical approval consolidation freeze | frozen |
 | V14.3.3 | `eae6844` approval execution and voice integration freeze | frozen |
-| V14.4 | `181fd78` "V14.4 supervised Cognitive OS freeze" | frozen |
-| V14.5 | `e2c06a8` the commit "V14.5 state and lifecycle cleanup freeze" after V14.4 (find it with `git log --oneline`) | frozen |
-| V14.6 / V14 final | the commit "DOOM V14 final production freeze" (find it with `git log --oneline`) | frozen |
+| V14.4 | `181fd78` "V14.4 supervised Cognitive OS freeze", tag `V14.4-FREEZE` | frozen |
+| V14.5 | `e2c06a8` "V14.5 state and lifecycle cleanup freeze", tag `V14.5-FREEZE` | frozen |
+| V14.6 / V14 final | `268cee8` "DOOM V14 final production freeze", tag `DOOM-V14-FINAL` | frozen |
 
 Verify the actual state with `git log --oneline` and `git tag`; never trust this table over Git.
 Do not amend, rewrite or move any frozen commit or tag.
