@@ -23,6 +23,7 @@
         APPROVAL_ORIGIN_INVALID: "DOOM could not verify where that request came from. Nothing was approved.",
         APPROVAL_CHANNEL_NOT_ALLOWED: "Approvals are only accepted from the dashboard.",
         APPROVALS_DISABLED: "Approvals are turned off.",
+        EXECUTION_DISABLED: "File operations are not enabled, so nothing was approved.",
         IDENTITY_REQUIRED: "Unlock ASK to review approvals.",
         CSRF_FAILURE: "Your session changed. Please try again.",
         NETWORK: "Network error. Nothing was approved; DOOM will retry shortly."
@@ -129,10 +130,19 @@
                 var data = {};
                 try { data = await res.json(); } catch (_err) { data = {}; }
                 if (res.ok && data.ok) {
-                    setStatus(kind === "approve"
-                        ? "Approved. It will run only when DOOM's approved-action execution is enabled."
-                        : "Rejected. Nothing will run.", "ok");
-                    outcome = { ok: true, status: data.status };
+                    if (kind !== "approve") {
+                        setStatus("Rejected. Nothing will run.", "ok");
+                    } else if (data.executed === true && data.verified === true) {
+                        setStatus("Approved and completed. The result was verified.", "ok");
+                    } else if (data.executed === true) {
+                        setStatus("Approved and run, but the result could not be verified. Check it manually.", "warn");
+                    } else if (typeof data.outcome === "string" && data.outcome) {
+                        setStatus("Approved, but it did not run (" + String(data.outcome).slice(0, 48) + ").", "warn");
+                    } else {
+                        setStatus("Approved. It will run only when DOOM's approved-action execution is enabled.", "ok");
+                    }
+                    outcome = { ok: true, status: data.status, executed: data.executed === true,
+                                verified: data.verified === true };
                 } else {
                     var code = data.error || (res.status === 403 ? "CSRF_FAILURE" : "HTTP_" + res.status);
                     setStatus(messageFor(code), "warn");

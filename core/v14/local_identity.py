@@ -399,6 +399,13 @@ def use_local_identity_resolver_for_tests(resolver: Optional[LocalIdentityResolv
         _RESOLVER = resolver
 
 
+def local_session_info(session_id: str) -> Optional[OriginSession]:
+    """V14.3.3: public, non-secret description of a local session held by THIS process, or None."""
+    with _LOCK:
+        resolver = _RESOLVER
+    return resolver.session_status(session_id) if resolver is not None else None
+
+
 # --- V14.3.2: origin verification for cross-channel approvals -----------------------------------
 
 OriginLookup = Callable[[str], Optional[OriginSession]]

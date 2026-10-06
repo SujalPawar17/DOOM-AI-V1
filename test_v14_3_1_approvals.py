@@ -601,6 +601,8 @@ class TestFlagAndScope(unittest.TestCase):
         users -= {"core/v14/approvals.py", "test_v14_3_1_approvals.py"}
         # V14.3.2 wires ONLY the flag-gated dashboard approval routes (and its own tests).
         users -= {"dashboard/server.py", "test_v14_3_2_dashboard_approval.py"}
+        # V14.3.3 adds the approved-action executor, the flag-gated voice/console entry hook, and its tests.
+        users -= {"core/v14/approved_actions.py", "core/commands.py", "test_v14_3_3_approval_execution.py"}
         self.assertEqual(users, set(), "no other runtime path may use the store yet")
 
     def test_K3_module_does_not_enable_capabilities(self):

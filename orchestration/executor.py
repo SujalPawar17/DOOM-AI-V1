@@ -5,6 +5,7 @@ from __future__ import annotations
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -34,6 +35,16 @@ _MAX_LEDGER = 256
 IDENTITY_MAX_LEN = 64
 
 Adapter = Callable[[PlanStep, GoalPlan], str]
+
+# V14.3.3 (D1): a plan hash alone is NOT authorization. execute_plan treats a matching
+# authorized_plan_hash as approval only when it can redeem a live, single-use execution claim
+# that a real approval step registered in this process (orchestration.authorization
+# .claim_authorization, after its atomic claim). The hash is deterministic and computable by
+# anyone; the claim is not. Claims are bounded, expire, and are consumed on use.
+_CLAIM_TTL_SECONDS = 120
+_MAX_CLAIMS = 256
+_CLAIM_LOCK = threading.Lock()
+_CLAIMS: "OrderedDict[Tuple[str, str, str, str], float]" = OrderedDict()
 
 
 @dataclass(frozen=True)
@@ -323,6 +334,44 @@ def _policy_needs_approval(plan: GoalPlan) -> bool:
         if rank >= RISK_RANK["MEDIUM"]:
             return True
     return False
+
+
+def _claim_key(plan: GoalPlan, identity: "ExecutionIdentity") -> Tuple[str, str, str, str]:
+    return (str(plan.plan_hash), str(identity.owner_id), str(identity.session_id), str(identity.computer_session_id))
+
+
+def register_execution_claim(plan: GoalPlan, identity: "ExecutionIdentity") -> None:
+    """Record that a real approval step just consumed an authorization for exactly this plan and
+    identity. Called only from orchestration.authorization.claim_authorization."""
+    if type(plan) is not GoalPlan or type(identity) is not ExecutionIdentity:
+        return
+    now = time.time()
+    with _CLAIM_LOCK:
+        for key in [k for k, exp in _CLAIMS.items() if exp <= now]:
+            del _CLAIMS[key]
+        _CLAIMS[_claim_key(plan, identity)] = now + _CLAIM_TTL_SECONDS
+        while len(_CLAIMS) > _MAX_CLAIMS:
+            _CLAIMS.popitem(last=False)
+
+
+def _consume_execution_claim(plan: GoalPlan, identity: "ExecutionIdentity") -> bool:
+    """Single use: True once per registered claim, then False."""
+    with _CLAIM_LOCK:
+        expires = _CLAIMS.pop(_claim_key(plan, identity), None)
+    return expires is not None and expires > time.time()
+
+
+def reset_execution_claims_for_tests() -> None:
+    with _CLAIM_LOCK:
+        _CLAIMS.clear()
+
+
+def _test_hooks_engaged() -> bool:
+    """True only inside use_test_execution_hooks (a test-only context that already replaces the
+    adapters themselves). Production never sets hooks, so production execution always needs a claim."""
+    with _HOOK_LOCK:
+        return any((_TEST_HOOKS.adapters is not None, _TEST_HOOKS.emergency_stop_fn is not None,
+                    _TEST_HOOKS.cancelled_fn is not None))
 
 
 def _revalidate(plan: GoalPlan) -> Optional[ExecutionStatus]:
@@ -688,6 +737,8 @@ def execute_plan(
     if any(_needs_computer_session(s) for s in plan.steps) and not plan.computer_session_id:
         return _result(plan, ExecutionStatus.SESSION_UNAVAILABLE, start=start)
     approval_ok = str(authorized_plan_hash) == plan.plan_hash
+    if approval_ok and _policy_needs_approval(plan) and not (_test_hooks_engaged() or _consume_execution_claim(plan, identity)):
+        approval_ok = False  # V14.3.3 (D1): a matching hash alone is not authorization; redeem the claim
     if _policy_needs_approval(plan) and not approval_ok:
         return _result(plan, ExecutionStatus.APPROVAL_REQUIRED, start=start, approval_granted=False)
     ordered = _topo(plan)

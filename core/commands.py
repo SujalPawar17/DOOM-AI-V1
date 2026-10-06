@@ -10,6 +10,22 @@ def _cognitive_os_enabled() -> bool:
     return os.getenv("DOOM_COGNITIVE_OS", "").strip().lower() in ("1", "true", "yes", "on")
 
 
+def _queue_workspace_request(text: str, source: str, identity):
+    """V14.3.3: a workspace file command from a trusted local origin becomes a canonical approval
+    request (dashboard approves). None = not a file command / approvals off: normal pipeline."""
+    try:
+        from core.v14 import approvals
+        if not approvals.approvals_enabled():
+            return None
+    except Exception:
+        return None
+    try:
+        from core.v14.approved_actions import queue_workspace_request
+        return queue_workspace_request(text, source, identity)
+    except Exception:
+        return "[V14.3.3] I couldn't queue that request."
+
+
 def _v8_process(text: str, lang: str, source: str, identity=None) -> str:
     return doom_core.process_request(text, lang, context={"input_source": source}, identity=identity)
 
@@ -42,6 +58,10 @@ def submit_user_input(command: str, lang: str = None, *, source: str = "text"):
             response = f"[V14.2] IDENTITY_REQUIRED: {reason}"
             speak(response, lang=lang)
             return response
+        queued = _queue_workspace_request(text, source, identity)
+        if queued is not None:
+            speak(queued, lang=lang)
+            return queued
         if _cognitive_os_enabled():
             # V13.1 controlled rollout of the unified cognitive OS (DOOM_COGNITIVE_OS=1):
             # safe V8 fallback only if it fails to initialize; never re-runs a request.

@@ -62,7 +62,7 @@ PURGE_RETENTION_SECONDS = 3600      # terminal / expired rows kept this long for
 ORIGIN_CHANNELS = frozenset({"voice", "console", "dashboard"})
 LOCAL_ORIGIN_CHANNELS = frozenset({"voice", "console"})
 APPROVING_CHANNELS = frozenset({"dashboard"})
-SUBJECT_KINDS = frozenset({"v8_plan", "connector", "computer_v12", "legacy_tool"})
+SUBJECT_KINDS = frozenset({"v8_plan", "connector", "computer_v12", "legacy_tool", "workspace_action"})
 APPROVABLE_RISKS = frozenset({"LOW", "MEDIUM"})          # HIGH / CRITICAL are never approvable
 VOICE_APPROVABLE_ACTIONS = frozenset({
     "filesystem.CREATE_DIRECTORY",

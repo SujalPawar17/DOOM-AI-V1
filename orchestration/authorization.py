@@ -9,7 +9,7 @@ import uuid
 from dataclasses import dataclass, replace
 from typing import Any, Dict, Optional, Tuple
 
-from orchestration.executor import ExecutionIdentity, validate_execution_identity
+from orchestration.executor import ExecutionIdentity, register_execution_claim, validate_execution_identity
 from orchestration.executor_errors import ExecutionStatus
 from orchestration.goal.plan_registry import RISK_RANK, policy_risk
 from orchestration.goal.plan_types import GoalPlan
@@ -252,4 +252,5 @@ def claim_authorization(
             authorized_plan_hash=plan.plan_hash,
             authorization_id=rec.authorization_id,
         )
+        register_execution_claim(plan, bound)  # V14.3.3 (D1): execution must redeem this claim
     return claim, "OK"

@@ -770,14 +770,24 @@ async def _v143_decide(request: Request, approval_id: str, decision: str):
         return JSONResponse({"ok": False, "error": status.value}, status_code=_v143_status_http(status))
     aid = str(approval_id or "")[:64]
     if decision == "approve":
-        grant, status = store.approve(aid, owner, approver_channel="dashboard", approver_session_id=session_hash)
-        del grant  # V14.3.2: execution is a later phase; the grant never leaves this process
-    else:
-        status = store.reject(aid, owner, approver_channel="dashboard", approver_session_id=session_hash)
+        # V14.3.3: workspace actions are approved, redeemed (one-time grant), executed from the STORED
+        # subject and verified in one server-side step; other subjects keep V14.3.2 behaviour.
+        from core.v14.approved_actions import approve_and_execute
+        done = approve_and_execute(store, aid, owner, session_hash)
+        if done.blocked:
+            return JSONResponse({"ok": False, "error": "EXECUTION_DISABLED", "reason": done.blocked},
+                                status_code=409)
+        if done.status is not ApprovalStatus.OK:
+            return JSONResponse({"ok": False, "error": done.status.value},
+                                status_code=_v143_status_http(done.status))
+        body = {"ok": True, "approval_id": aid, "status": "APPROVED", "executed": False}
+        if done.workspace:
+            body.update({"executed": done.executed, "verified": done.verified, "outcome": done.outcome})
+        return body
+    status = store.reject(aid, owner, approver_channel="dashboard", approver_session_id=session_hash)
     if status is not ApprovalStatus.OK:
         return JSONResponse({"ok": False, "error": status.value}, status_code=_v143_status_http(status))
-    return {"ok": True, "approval_id": aid, "status": "APPROVED" if decision == "approve" else "REJECTED",
-            "executed": False}
+    return {"ok": True, "approval_id": aid, "status": "REJECTED", "executed": False}
 
 
 @app.post("/api/v14/approvals/{approval_id}/approve")
