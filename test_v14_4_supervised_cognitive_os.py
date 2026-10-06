@@ -365,8 +365,37 @@ class TestSupervisionGate(unittest.TestCase):
 
     def test_G4_unquarantined_shell_is_a_violation(self):
         from core.v14 import tool_quarantine
-        with patch.object(tool_quarantine, "check", return_value=None):
-            self.assertIn("SHELL_NOT_QUARANTINED", supervision.check_supervision(self.ident()).violations)
+        for tool in supervision._SHELL_PROBES:
+            trimmed = {k: v for k, v in tool_quarantine.QUARANTINED_TOOLS.items() if k != tool}
+            with self.subTest(tool), patch.object(tool_quarantine, "QUARANTINED_TOOLS", trimmed):
+                self.assertIn("SHELL_NOT_QUARANTINED", supervision.check_supervision(self.ident()).violations)
+
+    def test_G13_probes_write_no_audit_events(self):
+        """V14.4.1: the gate is read-only; a healthy check records nothing (esp. no LEGACY_TOOL denials)."""
+        security_audit.clear_for_tests()
+        for _ in range(25):
+            self.assertTrue(supervision.check_supervision(self.ident()).ok)
+        self.assertEqual(security_audit.recent(), [])
+
+    def test_G14_gate_result_is_independent_of_an_authorized_tool_scope(self):
+        from core.v14 import tool_quarantine
+        security_audit.clear_for_tests()
+        with tool_quarantine.authorized_tool_scope("owner workstation request"):
+            self.assertTrue(supervision.check_supervision(self.ident()).ok)
+        self.assertEqual(security_audit.recent(), [], "no ALLOW/DENY record from a probe")
+
+    def test_G15_quarantine_itself_is_unchanged_and_still_audits_real_use(self):
+        from core.v14 import tool_quarantine
+        security_audit.clear_for_tests()
+        for tool, capability in (("terminal_execute", "shell"), ("coding_run_python", "python_exec"),
+                                 ("computer_open_app", "app_launch_shell"), ("system_lock_pc", "subprocess")):
+            self.assertEqual(tool_quarantine.check(tool), capability)
+        self.assertIsNone(tool_quarantine.check("a_read_only_tool"))
+        denies = [e for e in security_audit.recent() if e["event"] == "LEGACY_TOOL" and e["decision"] == "DENY"]
+        self.assertEqual(len(denies), 4, "real quarantine decisions are still recorded")
+        with tool_quarantine.authorized_tool_scope("owner request"):
+            self.assertIsNone(tool_quarantine.check("terminal_execute"))
+        self.assertEqual(security_audit.recent()[-1]["decision"], "ALLOW")
 
     def test_G5_open_cost_guard_is_a_violation(self):
         from core.cost_guard import cost_guard
@@ -463,6 +492,18 @@ class TestRolloutSupervision(unittest.TestCase):
         bad = types.SimpleNamespace(owner_id="", session_id=SESSION)
         r = self.rollout.route("hi", "en", "text", self.v8, identity=bad)
         self.assertEqual((r.route, r.detail), ("v8_fallback", "SUPERVISION:IDENTITY_REQUIRED"))
+
+    def test_R6_repeated_cognitive_requests_do_not_flood_the_audit_buffer(self):
+        """V14.4.1 regression: 4 quarantine-denied events per request used to evict real audit history."""
+        security_audit.clear_for_tests()
+        marker = security_audit.record("SENTINEL", "ALLOW", "KEEP_ME")
+        for i in range(security_audit.MAX_EVENTS // 2):
+            r = self.rollout.route(f"hi {i}", "en", "text", self.v8, identity=self.ident())
+            self.assertEqual(r.route, "cognitive")
+        events = security_audit.recent()
+        self.assertEqual([e for e in events if e["event"] == "LEGACY_TOOL"], [])
+        self.assertEqual(len(events), 1, "healthy requests add no audit events at all")
+        self.assertEqual(events[0]["reason"], marker["reason"], "earlier history is not evicted")
 
     def test_R5_a_fallback_runs_exactly_one_pipeline(self):
         with patch("proactive.computer.policy.browser_allowed", return_value=True):

@@ -242,3 +242,31 @@ files.
 - Import of `core.commands` initializes the local database (about 1.4 s); retained deliberately (V14.5).
 - 16 historical frozen-V8 test failures remain (listed in the master specification).
 - The user's uncommitted browser changes remain in the working tree; browser automation stays OFF.
+
+---
+
+## V14.4.1 — Supervision gate audit-noise fix (follow-up to V14.4)
+
+**Finding (supervised Cognitive OS trial).** The V14.4 gate's shell-quarantine probe called
+`tool_quarantine.check()`, which writes an audit record per call. Every Cognitive OS request therefore added
+four `LEGACY_TOOL DENY QUARANTINED` events, so the 512-event audit buffer would be overwritten after about
+128 requests and real security history lost. The probe would also have reported "not quarantined" (and
+recorded ALLOW events) inside an authorized owner tool scope.
+
+**Fix (one function).** `core/v14/supervision.py::_shell_quarantined` now checks membership in the static
+`tool_quarantine.QUARANTINED_TOOLS` registry: no audit record, no dependence on the call scope.
+`core/v14/tool_quarantine.py` is unchanged, so quarantine denies exactly the same actions and still audits
+real use.
+
+**Tests** (`test_v14_4_supervised_cognitive_os.py`, 45 -> 49): G4 now removes each probed tool from the
+registry; G13 (25 healthy checks write zero audit events); G14 (result unchanged inside an authorized tool
+scope, no ALLOW/DENY record); G15 (quarantine still denies the same four tools, still records real DENY and
+ALLOW decisions); R6 (about 256 consecutive Cognitive OS requests add zero events and evict none of the
+earlier history). Mutation checks: 5/5 caught (probe reverted to the recording `check()`, probe removed,
+quarantine no longer denies, registry emptied, quarantine stops auditing).
+Live check: one real request with `DOOM_COGNITIVE_OS=1` (process-local) now produces only the normal
+`LOCAL_IDENTITY` event and no `LEGACY_TOOL` events.
+
+**Regression.** Full serial regression 1965 passed / 16 failed / 8 skipped / 0 errors (identical to the
+baseline; the same 16 known failures). V14 suites: V14.1 44, V14.2 38, V14.3.1 43, V14.3.2 39, V14.3.3 55,
+V14.4 49, V14.5 17, V14.6 15 passed.

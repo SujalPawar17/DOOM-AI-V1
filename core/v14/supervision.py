@@ -64,8 +64,10 @@ def _browser_off() -> Optional[str]:
 
 def _shell_quarantined() -> Optional[str]:
     try:
-        from core.v14 import tool_quarantine
-        return None if all(tool_quarantine.check(name) is not None for name in _SHELL_PROBES) else "SHELL_NOT_QUARANTINED"
+        # Registry membership only: tool_quarantine.check() writes an audit record per call (and honours an
+        # authorized owner scope), neither of which belongs in a per-request read-only probe.
+        from core.v14.tool_quarantine import QUARANTINED_TOOLS
+        return None if all(name in QUARANTINED_TOOLS for name in _SHELL_PROBES) else "SHELL_NOT_QUARANTINED"
     except Exception:
         return "SHELL_NOT_QUARANTINED"
 
