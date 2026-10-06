@@ -161,3 +161,84 @@ Full serial regression (98 suites): **1965 passed / 16 failed / 8 skipped / 0 er
 baseline (the 16 known historical failures). V14 suites (venv): V14.1 44, V14.2 38, V14.3.1 43, V14.3.2 39,
 V14.3.3 55, V14.4 45, V14.5 17 passed. The V14.3.1 scope guard (K2) allowlist gained the V14.5 test file
 (tests only, same pattern as V14.3.3). All pre-existing dirty files verified byte-identical.
+
+---
+
+## V14.6 — Final production acceptance
+
+**Scope.** No new features and no runtime code changes. Static and dynamic security audit, full
+regression, performance and a controlled long run, cost audit, canonical documentation and the release
+file-set inventory.
+
+### Security audit
+Static (`test_v14_6_final_audit.py`, AST based): no `eval`/`exec`/`compile`/`__import__`, no `os.system`,
+`subprocess`, `pickle`, `yaml.load` and no `shell=` in any V14 runtime module or in the dashboard server;
+V14 runtime modules never import `subprocess`/`pickle`, never construct a voice engine or audio output and
+never touch STT; every V14 module is tracked and there are no untracked V14 sources; no secret material
+(API-key shapes, private keys, literal passwords/tokens) in tracked V14 files or docs; `.env` is untracked
+and ignored at HEAD (the only secret-shaped strings in the repository are documented dummy fixtures).
+Dynamic: V14.1 (Origin + owner session + CSRF boundary, WebSocket origin), V14.2 (owner/session spoofing,
+revocation, ticket replay), V14.3.1/3.2 (replay, expiry, plan/subject substitution, self-approval,
+cross-process approval state), V14.3.3 (D1 claim gate, stored-subject execution, two-process approval),
+V14.4 (D2/D3/D4, risk tiers, lifecycle failures, supervision gate), V14.5 (bounded stores).
+Mutation checks across phases: V14.3.3 8/8, V14.4 8/8, V14.5 5/5 caught.
+
+### Frozen areas and fail-closed defaults (tested)
+- `core/stt`, `core/voice`, `core/cinematic_voice.py`: zero diff against the V9 freeze commit.
+- With no flags set: approvals disabled, Cognitive OS off, computer filesystem execution not ready,
+  browser not allowed. With computer/OS/approvals flags ON: browser still off and shell/interpreter/app
+  tools still quarantined.
+- Cost Guard blocks paid cloud LLM, unattested resources and edge-TTS; the supervision gate passes on the
+  production configuration. No V14 code or route references a paid provider.
+- `claim_authorization` is never called by V10, V11 or the execution layer.
+
+### Controlled long run (`TestControlledLongRun`)
+90 plan -> approve cycles through the real DoomOS pipeline: exactly one execution per approval, replay of
+every approved request rejected with no second execution, intruder sessions rejected, no un-approved
+request executed, stores bounded (V8 pending plans, DoomOS routes, executor claims), thread count flat,
+live-object growth about 7 per cycle (flat), consumed requests stay single-use afterwards. Six threads
+approving one request at once: exactly one wins and one execution happens.
+Performance audit (`doom_performance_audit.py --cycles 1000`): 0 duplicate actions, 10 of 10 approvals
+executed exactly once, threads 2 / 3 / 2, traced steady growth about 657 KB, RSS about 175 MB, all 13
+internal bound checks true. Latency is reported for the V14.5 measurement (approval p50 34.4 ms,
+21.8 cycles/s). The V14.6 re-runs measured 5.2 cycles/s because the host was throttled (laptop on battery,
+a pure-Python 10^7 loop took 7.15 s and the unrelated V14.1 suite ran 3.4x slower), with identical memory,
+thread and duplicate metrics; V14.6 contains no runtime code change relative to V14.5.
+
+### Cost audit (HARD $0)
+All providers are local (PostgreSQL on loopback, Ollama on localhost, Kokoro/Piper/pyttsx3, local
+Whisper). Paid or non-attested resources are blocked by Cost Guard and by the supervision gate. No
+recurring-cost dependency was added in V14.
+
+### Regression
+Full serial regression (98 suites): **1965 passed / 16 failed / 8 skipped / 0 errors**, identical to the
+baseline; the 16 failures are exactly the known historical set. V14 suites (venv): V14.1 44, V14.2 38,
+V14.3.1 43, V14.3.2 39, V14.3.3 55, V14.4 45, V14.5 17, V14.6 15 passed. One-off observation:
+`test_v8_authorization_path.py::test_17_low_plan_does_not_use_medium_path` failed once in a combined
+five-file run and passed in isolation and in three reruns (including the same combination); it exercises the
+live planner/executor and is treated as an intermittent environmental flake, not a V14 regression.
+
+### Release file-set inventory (V13 `a63da61` .. V14 final)
+Runtime: `core/v14/` (approvals, approvals_schema, approved_actions, http_boundary, local_identity,
+security_audit, supervision, tool_quarantine, workspace, migrations/v143_approvals.sql),
+`core/commands.py`, `core/orchestrator.py`, `core/task_engine.py`, `core/v10|v11|v12/cognitive_orchestrator.py`,
+`core/v12/doom_os.py`, `core/v13/cognitive_os_rollout.py`, `dashboard/` (server, ask_session, run_dashboard,
+static UI), `ide/`, `database/postgres_db.py`, `orchestration/authorization.py` (committed V14 lines only),
+`orchestration/executor.py`, `tools/base.py`, `tools/serial_regression.py`.
+Tests: `test_v14_1_security`, `test_v14_2_identity`, `test_v14_3_1_approvals`, `test_v14_3_2_dashboard_approval`,
+`test_v14_3_3_approval_execution`, `test_v14_4_supervised_cognitive_os`, `test_v14_5_lifecycle`,
+`test_v14_6_final_audit` and the amended frozen suites.
+Docs: `AGENTS.md`, `DOOM_MASTER_AUTONOMOUS_DEVELOPMENT_SPEC.md`, this report, the V14.1/V14.2 reports and
+design notes, `DOOM_UI_DESIGN_SYSTEM.md`, `DOOM_UI_SCREENSHOTS/`.
+Not part of the release (pre-existing user work, left untouched and uncommitted): the user's modified
+`.gitignore`, `doom.py`, `orchestration/{decision,task}/*`, `proactive/computer/**` browser hunks and
+`orchestration/authorization.py` browser hunks, older V6 release reports, ~150 untracked debug and scratch
+files.
+
+### Known limitations
+- The Cognitive OS stays opt-in (`DOOM_COGNITIVE_OS=1`); the V8 core is the default and the fallback.
+- Plan approvals through DoomOS have no production caller; dashboard approvals use the V8 and canonical
+  V14 routes. Voice approvals are limited to workspace file operations.
+- Import of `core.commands` initializes the local database (about 1.4 s); retained deliberately (V14.5).
+- 16 historical frozen-V8 test failures remain (listed in the master specification).
+- The user's uncommitted browser changes remain in the working tree; browser automation stays OFF.

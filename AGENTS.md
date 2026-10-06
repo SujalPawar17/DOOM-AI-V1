@@ -633,3 +633,33 @@ Regression commands (V12, in addition to V11 above):
 ## Autonomous Development Source of Truth
 
 Before any DOOM development work, read DOOM_MASTER_AUTONOMOUS_DEVELOPMENT_SPEC.md. The repository and this specification are the source of truth for autonomous DOOM development. Determine the current phase from the repository and continue the approved roadmap without requiring phase-by-phase user instructions.
+
+
+## V14 — PRODUCTION SECURITY PROGRAM (FROZEN)
+
+Built on frozen V8–V13 (branch DOOM-V14-2). Phases and freezes: V14.1 production security hardening,
+UI visual identity, V14.2 trusted local identity, V14.3.2 canonical approval, V14.3.3 approval execution
+and voice integration, V14.4 supervised Cognitive OS, V14.5 state and lifecycle cleanup, V14.6 final
+production freeze. Canonical documents: `DOOM_V14_ACCEPTANCE_REPORT.md` (per-phase evidence) and
+`DOOM_MASTER_AUTONOMOUS_DEVELOPMENT_SPEC.md` (governing specification and roadmap).
+
+Durable rules (do not weaken):
+- Identity comes only from the trusted local identity (`core/v14/local_identity.py`); never from a request.
+- One canonical approval system (`core/v14/approvals.py`, PostgreSQL, single-use, TTL-bound, flag
+  `DOOM_V14_APPROVALS_ENABLED=1`, default off). Approve -> redeem -> execute the STORED subject
+  (`core/v14/approved_actions.py`) -> verify independently. Never re-plan after approval; never execute
+  because a plan hash matches (executor claim registry, `orchestration/executor.py`).
+- Voice-approvable scope: workspace file operations only (create directory, write file, copy). Browser,
+  computer CLICK/TYPE, shell, network and system actions are never voice-approvable.
+- Browser automation, unrestricted computer control and unrestricted shell stay OFF. HARD $0 cost.
+  STT and the V9 voice architecture are frozen (tested unchanged since the V9 freeze commit).
+- The unified Cognitive OS (`DOOM_COGNITIVE_OS=1`, opt-in) runs only through the supervision gate
+  (`core/v14/supervision.py`); a violated invariant routes the request to the V8 core.
+- Every in-memory authorization store is bounded and expiring; canonical-store maintenance is throttled and
+  uses only the stores' retention contract. No destructive DB cleanup without owner authorization.
+
+Regression: `python tools/serial_regression.py <out.json>` (baseline 1965 passed / 16 failed / 8 skipped /
+0 errors; the 16 are the known historical frozen-V8 failures), plus the V14 suites run with
+`.venv/Scripts/python.exe`: `test_v14_1_security.py`, `test_v14_2_identity.py`, `test_v14_3_1_approvals.py`,
+`test_v14_3_2_dashboard_approval.py`, `test_v14_3_3_approval_execution.py`,
+`test_v14_4_supervised_cognitive_os.py`, `test_v14_5_lifecycle.py`, `test_v14_6_final_audit.py`.
