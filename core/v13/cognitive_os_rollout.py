@@ -140,6 +140,13 @@ class CognitiveOSRollout:
         if rollout_mode() is RolloutMode.OFF:
             self._count("v8")
             return RoutedResponse(v8_handler(text, lang, source), "v8")
+        # V14.4 supervised capability gate: any violated invariant (or a missing trusted
+        # identity) keeps this request on the V8 core, where nothing has run yet.
+        from core.v14.supervision import enforce
+        report = enforce(identity)
+        if not report.ok:
+            self._count("v8_fallback")
+            return RoutedResponse(v8_handler(text, lang, source), "v8_fallback", "SUPERVISION:" + report.first)
         doom_os, error = self._ensure_os()
         if doom_os is None:
             # Nothing ran in DoomOS: falling back cannot duplicate an action.

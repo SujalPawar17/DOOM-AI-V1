@@ -628,3 +628,8 @@ Regression commands (V12, in addition to V11 above):
   python test_v12_1_response_intelligence.py
   python test_v12_1_live_local_model.py   (skips without local Ollama)
   python doom_performance_audit.py --cycles 1000
+
+
+## Autonomous Development Source of Truth
+
+Before any DOOM development work, read DOOM_MASTER_AUTONOMOUS_DEVELOPMENT_SPEC.md. The repository and this specification are the source of truth for autonomous DOOM development. Determine the current phase from the repository and continue the approved roadmap without requiring phase-by-phase user instructions.

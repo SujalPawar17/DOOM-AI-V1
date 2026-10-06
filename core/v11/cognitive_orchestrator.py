@@ -249,9 +249,14 @@ class V11CognitiveOrchestrator:
         context: Optional[Dict[str, Any]] = None,
         project_id: Optional[str] = None,
         authorized_plan_hash: str = "",
-        computer_session_id: str = ""
+        computer_session_id: str = "",
+        approved_plan: Any = None
     ) -> Dict[str, Any]:
-        """Process a complete cognitive cycle through the V11 architecture pipeline."""
+        """Process a complete cognitive cycle through the V11 architecture pipeline.
+
+        V14.4 (D2): ``approved_plan`` is the exact plan an approval claimed. When given, the planning
+        stage is replaced by it: nothing is re-planned after approval, and the executor still needs
+        the redeemable claim for that plan."""
         start_time = time.time()
         with self._state_lock:
             cycle_number = self.cycle_count
@@ -371,16 +376,28 @@ class V11CognitiveOrchestrator:
 
             # Stage 7: Planning when required (V10.5)
             planning_start = time.time()
-            # Always call planning_integration; it returns planning_required=False
-            # for non-plan cycles, and planning_required=True with a plan for plan cycles.
-            planning_result: PlanningResult = self.planning_integration(
-                fused_context=fused_context,
-                goal_understanding=goal_understanding_result,
-                reasoning_result=reasoning_result,
-                decision_result=decision_result,
-                owner_id=owner_id,
-                session_id=session_id
-            )
+            if approved_plan is not None:
+                # V14.4 (D2): execute EXACTLY the approved plan. Never re-plan after approval.
+                plan_ok = (getattr(approved_plan, "plan_hash", "")
+                           and str(authorized_plan_hash) == str(approved_plan.plan_hash)
+                           and getattr(approved_plan, "owner_id", None) == owner_id
+                           and getattr(approved_plan, "session_id", None) == session_id)
+                planning_result: PlanningResult = PlanningResult(
+                    planning_required=True, planning_successful=bool(plan_ok),
+                    plan=approved_plan if plan_ok else None,
+                    plan_id=getattr(approved_plan, "plan_id", "") if plan_ok else "",
+                    error=None if plan_ok else "APPROVED_PLAN_MISMATCH")
+            else:
+                # Always call planning_integration; it returns planning_required=False
+                # for non-plan cycles, and planning_required=True with a plan for plan cycles.
+                planning_result = self.planning_integration(
+                    fused_context=fused_context,
+                    goal_understanding=goal_understanding_result,
+                    reasoning_result=reasoning_result,
+                    decision_result=decision_result,
+                    owner_id=owner_id,
+                    session_id=session_id
+                )
             planning_time = (time.time() - planning_start) * 1000
             result["stages"]["planning"] = {
                 "completed": True,

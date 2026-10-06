@@ -26,7 +26,7 @@ from core.v10.goal_understanding import goal_understanding
 from core.v10.planning_integration import integrate_planning
 from core.v10.reasoning_decision import integrate_reasoning_decision
 from orchestration.authorization import (
-    stash_pending_plan, pending_display, claim_authorization, 
+    stash_pending_plan, pending_display, 
     medium_computer_approvable, AuthorizationClaim
 )
 from core.verifier import verifier  # singleton instance
@@ -288,37 +288,23 @@ class CognitiveOrchestrator:
                     )
 
                     if stash_error == "OK" and pending_id:
-                        # Check if plan is approvable
+                        # V14.4 (D3): V10 must NEVER approve its own plan. The plan stays pending
+                        # until an approving channel claims it through the canonical approval flow.
                         is_approvable, approval_error = medium_computer_approvable(planning_result.plan)
-                        if is_approvable:
-                            # Claim authorization
-                            claim, claim_error = claim_authorization(
-                                pending_id=pending_id,
-                                identity=identity
-                            )
-                            if claim_error == "OK" and claim is not None:
-                                authorization_claim = claim
-                                authorized_plan = claim.plan
-                                result["stages"]["authorization"] = {
-                                    "completed": True,
-                                    "authorized": True,
-                                    "authorization_id": claim.authorization_id,
-                                    "time_ms": (time.time() - auth_start) * 1000
-                                }
-                            else:
-                                result["stages"]["authorization"] = {
-                                    "completed": True,
-                                    "authorized": False,
-                                    "error": claim_error,
-                                    "time_ms": (time.time() - auth_start) * 1000
-                                }
-                        else:
-                            result["stages"]["authorization"] = {
-                                "completed": True,
-                                "authorized": False,
-                                "error": stash_error,
-                                "time_ms": (time.time() - auth_start) * 1000
-                            }
+                        result["stages"]["authorization"] = {
+                            "completed": True,
+                            "authorized": False,
+                            "pending_id": pending_id,
+                            "error": "APPROVAL_REQUIRED" if is_approvable else approval_error,
+                            "time_ms": (time.time() - auth_start) * 1000
+                        }
+                    else:
+                        result["stages"]["authorization"] = {
+                            "completed": True,
+                            "authorized": False,
+                            "error": stash_error,
+                            "time_ms": (time.time() - auth_start) * 1000
+                        }
 
                     result["provenance"]["authorization"] = {
                         "authorized": authorization_claim is not None,

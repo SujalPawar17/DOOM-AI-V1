@@ -186,10 +186,13 @@ class DoomOS:
             owner_id=route["owner"], session_id=route["session"], computer_session_id=computer_session_id))
         if claim is None:
             return self._out(DoomReply(f"That approval can't be used ({code}).", "rejected"), lang)
+        # V14.4 (D2): execute the plan that was approved (claim.plan, held server-side), never a
+        # re-plan of the original text. The executor still redeems the claim registered by the claim.
         cycle = self.orchestrator.process_cognitive_cycle(
             user_input=route["text"], owner_id=route["owner"], session_id=route["session"], lang=lang,
             authorized_plan_hash=claim.authorized_plan_hash,
-            computer_session_id=claim.identity.computer_session_id)
+            computer_session_id=claim.identity.computer_session_id,
+            approved_plan=claim.plan)
         return self._out(DoomReply(cycle.get("response_text") or "", "approval",
                                    {"success": bool(cycle.get("success"))}), lang)
 

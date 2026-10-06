@@ -384,22 +384,17 @@ class TaskEngine:
         self._active_task = None
         state_machine.transition_to(DoomState.IDLE, "Standing by, Boss.")
 
-    def require_user_approval(self, tool_name: str, tool_args: Dict[str, Any], operation_id: Optional[str] = None) -> str:
-        """Pauses task execution until user authorizes a high-risk tool. Returns operation token."""
-        if not self._active_task:
-            return ""
-        self._active_task.status = TaskStatus.WAITING_FOR_APPROVAL
-        self._active_task.user_approval_required = True
-
+    def _new_pending_approval(self, tool_name: str, tool_args: Dict[str, Any],
+                              operation_id: Optional[str] = None) -> Tuple[Dict[str, Any], str]:
+        """The ONE constructor of a legacy pending approval (V14.4 D4: the resume path uses it too).
+        Bound to task + tool + args, unguessable (random nonce), requester-bound, time-stamped."""
         import hashlib
         import secrets
         args_repr = json.dumps(tool_args, sort_keys=True, default=str)
-        # V14.1: bound to task + tool + args and unguessable (random nonce).
         op_token = hashlib.sha256(
             f"{self._active_task.task_id}::{tool_name}::{args_repr}::{secrets.token_hex(16)}".encode()).hexdigest()[:32]
         requester = _LEGACY_REQUESTER.get() or {}
-
-        self._active_task.pending_tool_call = {
+        return {
             "name": tool_name,
             "args": tool_args,
             "operation_id": operation_id or f"op_{time.time_ns()}",
@@ -407,7 +402,17 @@ class TaskEngine:
             "timestamp": time.time(),
             "requester_owner": requester.get("owner_id", ""),
             "requester_session": requester.get("session_id", ""),
-        }
+        }, op_token
+
+    def require_user_approval(self, tool_name: str, tool_args: Dict[str, Any], operation_id: Optional[str] = None) -> str:
+        """Pauses task execution until user authorizes a high-risk tool. Returns operation token."""
+        if not self._active_task:
+            return ""
+        self._active_task.status = TaskStatus.WAITING_FOR_APPROVAL
+        self._active_task.user_approval_required = True
+
+        pending, op_token = self._new_pending_approval(tool_name, tool_args, operation_id)
+        self._active_task.pending_tool_call = pending
         state_machine.transition_to(
             DoomState.WAITING_FOR_APPROVAL,
             f"Authorization required: {tool_name}",
@@ -540,7 +545,9 @@ class TaskEngine:
                     next_step.status = StepStatus.BLOCKED
                     self._active_task.status = TaskStatus.WAITING_FOR_APPROVAL
                     self._active_task.user_approval_required = True
-                    self._active_task.pending_tool_call = {"name": next_step.tool_name, "args": next_step.tool_args or {}}
+                    # V14.4 (D4): a resumed approval is a real approval: token, requester binding, timestamp.
+                    self._active_task.pending_tool_call, _op_token = self._new_pending_approval(
+                        next_step.tool_name, next_step.tool_args or {})
                     state_machine.transition_to(
                         DoomState.WAITING_FOR_APPROVAL,
                         f"Resumed: Authorization required for {next_step.tool_name}",

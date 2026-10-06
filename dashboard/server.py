@@ -3,6 +3,7 @@ import sys
 import json
 import asyncio
 import time
+import types
 import psutil
 from typing import Dict, Any, List, Optional
 from dotenv import load_dotenv
@@ -1287,9 +1288,14 @@ async def get_task(task_id: str):
     return task.to_dict()
 
 @app.post("/api/tasks/{task_id}/resume")
-async def resume_task(task_id: str):
-    """Resumes a paused/failed task from checkpoint."""
-    task = task_engine.resume_task(task_id)
+async def resume_task(request: Request, task_id: str):
+    """Resumes a paused/failed task from checkpoint.
+    V14.4 (D4): a resumed task that needs approval again is bound to THIS authenticated session."""
+    from core.task_engine import legacy_request_identity
+    sess = session_of(request)
+    with legacy_request_identity(types.SimpleNamespace(owner_id=str(sess.get("owner_id") or ""),
+                                                       session_id=str(sess.get("session_id_hash") or ""))):
+        task = task_engine.resume_task(task_id)
     if not task:
         raise HTTPException(status_code=404, detail="Task not found or cannot be resumed")
     

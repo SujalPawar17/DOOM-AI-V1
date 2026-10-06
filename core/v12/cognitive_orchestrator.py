@@ -36,7 +36,7 @@ class V12CognitiveOrchestrator(V11CognitiveOrchestrator):
     def process_cognitive_cycle(self, user_input: str, owner_id: str, session_id: str = "",
                                 lang: Optional[str] = None, context: Optional[Dict[str, Any]] = None,
                                 project_id: Optional[str] = None, authorized_plan_hash: str = "",
-                                computer_session_id: str = "") -> Dict[str, Any]:
+                                computer_session_id: str = "", approved_plan: Any = None) -> Dict[str, Any]:
         # V12.2: learned knowledge reaches Context Fusion through the hardened caller-
         # context channel; caller-supplied keys (e.g. monitoring metadata) take precedence.
         try:
@@ -53,6 +53,7 @@ class V12CognitiveOrchestrator(V11CognitiveOrchestrator):
             user_input=user_input, owner_id=owner_id, session_id=session_id, lang=lang,
             context=merged_context or None, project_id=project_id,
             authorized_plan_hash=authorized_plan_hash, computer_session_id=computer_session_id,
+            approved_plan=approved_plan,
         )
         result.setdefault("stages", {})["perception"] = {
             "completed": True, "percept_keys": sorted(k for k in merged_context if k.startswith("percept_"))}
