@@ -87,3 +87,77 @@ suites pass with the gate in place. All 171 pre-existing dirty/untracked files v
 - Plan approvals through DoomOS have no production caller (the dashboard approves through the V8 and
   canonical V14 routes); the Cognitive OS stays opt-in (`DOOM_COGNITIVE_OS=1`).
 - The gate's executor-test-hook probe is strict-mode only (frozen suites run the rollout under hooks).
+
+---
+
+## V14.5 — State and lifecycle cleanup
+
+**Scope.** Audit identity, session and approval lifecycle, stale grants, duplicate approval stores,
+import-time side effects, memory growth and resource cleanup; one coherent lifecycle model; measure
+overhead; no destructive DB cleanup; consolidate only what is provably safe.
+
+### Lifecycle model (one rule: every record is bounded and expires; nothing outlives its TTL as authority)
+| State | Where | Bound / expiry | V14.5 |
+|---|---|---|---|
+| Local identity sessions / tickets | `core/v14/local_identity.py` (memory) | 16 sessions, 256 tickets, TTL, sticky revocation | audited, unchanged |
+| Origin-session registry | `doom_v14_origin_sessions` (PostgreSQL) | per-session expiry | now purged by maintenance (retention 1 h) |
+| Canonical approvals | `doom_v14_approval_requests` (PostgreSQL) | TTL 120 s (cap 300), 64 pending per owner | now expired + purged by maintenance (see below) |
+| V8 pending plans / grants | `orchestration/authorization._PENDING` (memory) | TTL 120 s, but NO eviction before V14.5 | **fixed: hard cap 512 + retention prune** |
+| Executor execution claims | `orchestration/executor._CLAIMS` | 256, TTL 120 s, single use | audited, unchanged |
+| DoomOS pending routes | `DoomOS._pending` | `MAX_PENDING_ROUTES` | audited, unchanged |
+| Security audit ring | `core/v14/security_audit` | 512 events, fixed codes | audited, unchanged |
+
+### Defects found and fixed
+1. **Unbounded V8 pending-plan store (memory growth, stale grants).** Every stashed plan (with its full
+   plan object) stayed in `_PENDING` forever, including consumed/expired ones. Fix
+   (`orchestration/authorization.py`): `_prune_pending_locked` runs under the existing lock on each stash:
+   records past `expires_at + PENDING_RETENTION_SECONDS (600 s)` are dropped, and a hard cap
+   `MAX_PENDING_PLANS = 512` evicts the oldest first. An evicted or dropped request answers
+   `PLAN_NOT_FOUND` (denied); replay of a consumed/expired grant is still answered precisely inside the
+   retention window. Only these lines of the file are part of the freeze; the user's uncommitted browser
+   hunks in the same file are untouched and unstaged.
+2. **Canonical-store maintenance had no caller.** `expire_due()` / `purge()` existed (V14.3.1) but nothing
+   invoked them, so terminal and expired rows would accumulate once the feature is enabled. Fix
+   (`core/v14/approvals.py`): `maintain_approvals()` is throttled (60 s), a no-op while
+   `DOOM_V14_APPROVALS_ENABLED` is off, never raises, uses only the stores' own retention contract
+   (live requests expire within 300 s and are never deleted; rows are deleted only after 1 h past
+   expiry), and is triggered from `get_approval_store()`. The live `doom_v14_approval_requests` and
+   origin tables do not exist (feature off), so no data was touched.
+
+### Audited and deliberately retained
+- **Import-time DB initialization.** `import core.commands` takes ~1.7 s, ~1.4 s of it `database.postgres_db`
+  (singleton connect, `CREATE DATABASE IF NOT EXISTS`-style check, idempotent `CREATE TABLE IF NOT EXISTS`,
+  V8 ledger DDL). It is local-only (non-loopback hosts are Cost-Guard-blocked), fails closed without a
+  configured password, and is relied on by many frozen modules via the module-level singleton. Making it
+  lazy would be a broad change to a frozen V5 foundation with no equivalence proof, so it is retained and
+  recorded as a known characteristic. V14 modules themselves have no import-time calls or threads (tested).
+- **Duplicate approval stores** (V6/legacy task engine, V8 authorization, V12.3 gateway, V12.5 controller,
+  DoomOS pending routes, V14 canonical). All are active, scoped, bounded and single-use; none is
+  unreachable or redundant, so none was removed. The canonical V14 store stays the only authority for
+  `workspace_action` (see V14.4 classification).
+- No destructive DB cleanup was performed: the V8 task ledger (256 tasks / 1867 transitions) is untouched.
+
+### Measurements (same machine, vs `DOOM_FINAL_PERFORMANCE_REPORT.md`, 1000 cycles)
+| Metric | Before | V14.5 |
+|---|---|---|
+| approval cycle p50 / p95 | 34.1 / 75.4 ms | 34.4 / 77.4 ms |
+| RSS end | 174.4 MB | 174.0 MB |
+| threads baseline / max / end | 2 / 3 / 2 | 2 / 3 / 2 |
+| traced steady growth | 652.6 KB | 656.7 KB |
+| duplicate actions; approvals executed exactly once | 0; 10 of 10 | 0; 10 of 10 |
+| supervision gate | n/a | 0.08 ms per request |
+Throughput 21.8 cycles/s, CPU 91 % of one core (unchanged workload).
+
+### Tests (`test_v14_5_lifecycle.py`, 17 tests)
+Hard bound (sequential, concurrent 8 threads x 120), oldest-first eviction and denial of an evicted
+request, live requests survive and still authorize, retention window semantics (expired / consumed
+replay answers, then drop), memory flat over 2000 stashes, maintenance (both stores, throttle, flag-off
+no-op, never raises, contract retention, no raw SQL, accessor trigger), inventory (all stores bounded,
+no import-time calls or threads in V14 modules). Mutation checks: **5/5 caught** (pruning removed,
+zero retention, wrong eviction order, maintenance no-op, maintenance ignoring the flag).
+
+### Regression
+Full serial regression (98 suites): **1965 passed / 16 failed / 8 skipped / 0 errors**, identical to the
+baseline (the 16 known historical failures). V14 suites (venv): V14.1 44, V14.2 38, V14.3.1 43, V14.3.2 39,
+V14.3.3 55, V14.4 45, V14.5 17 passed. The V14.3.1 scope guard (K2) allowlist gained the V14.5 test file
+(tests only, same pattern as V14.3.3). All pre-existing dirty files verified byte-identical.

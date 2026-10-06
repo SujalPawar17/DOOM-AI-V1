@@ -864,6 +864,40 @@ def get_origin_session_registry() -> Tuple[Optional[PostgresOriginSessionRegistr
         return _REGISTRY, ApprovalStatus.OK
 
 
+MAINTENANCE_INTERVAL_S = 60.0
+_MAINT_LOCK = threading.Lock()
+_MAINT_LAST = 0.0
+
+
+def maintain_approvals(*, force: bool = False, clock: Callable[[], float] = time.monotonic) -> bool:
+    """V14.5: bounded, throttled lifecycle maintenance of the canonical stores.
+
+    Applies the stores' own retention contract: PENDING / APPROVED rows past their TTL become
+    EXPIRED (never executable), and rows (and origin-session rows) expired for longer than
+    PURGE_RETENTION_SECONDS are deleted. Live requests are never touched (every request expires
+    within MAX_TTL_SECONDS). At most once per MAINTENANCE_INTERVAL_S per process; never raises;
+    a no-op while the feature flag is off. Returns True when it ran."""
+    global _MAINT_LAST
+    if not approvals_enabled():
+        return False
+    now = clock()
+    with _MAINT_LOCK:
+        if not force and _MAINT_LAST and now - _MAINT_LAST < MAINTENANCE_INTERVAL_S:
+            return False
+        _MAINT_LAST = now
+    with _STORE_LOCK:
+        store, registry = _STORE, _REGISTRY
+    try:
+        if store is not None:
+            store.expire_due()
+            store.purge()
+        if registry is not None:
+            registry.purge()
+    except Exception:
+        return False
+    return True
+
+
 def get_approval_store(origin_validator: Optional[OriginValidator] = None
                        ) -> Tuple[Optional[PostgresApprovalStore], ApprovalStatus]:
     """The canonical store, or (None, DISABLED) while DOOM_V14_APPROVALS_ENABLED is not '1'.
@@ -887,7 +921,9 @@ def get_approval_store(origin_validator: Optional[OriginValidator] = None
             if not store.ensure_schema():
                 return None, ApprovalStatus.STORE_UNAVAILABLE
             _STORE = store
-        return _STORE, ApprovalStatus.OK
+        result = _STORE
+    maintain_approvals()
+    return result, ApprovalStatus.OK
 
 
 def reset_approval_store_for_tests() -> None:

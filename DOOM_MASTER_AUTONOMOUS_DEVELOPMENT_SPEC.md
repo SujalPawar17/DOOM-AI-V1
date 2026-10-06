@@ -54,7 +54,8 @@ Branch history (current branch `DOOM-V14-2`; no upstream configured; nothing pus
 | V14.2 | `54cec0c` trusted local identity freeze | frozen |
 | V14.3.2 | `bf0e9f7` canonical approval consolidation freeze | frozen |
 | V14.3.3 | `eae6844` approval execution and voice integration freeze | frozen |
-| V14.4 | the commit "V14.4 supervised Cognitive OS freeze" directly after V14.3.3 (find it with `git log --oneline`) | frozen |
+| V14.4 | `181fd78` "V14.4 supervised Cognitive OS freeze" | frozen |
+| V14.5 | the commit "V14.5 state and lifecycle cleanup freeze" after V14.4 (find it with `git log --oneline`) | frozen |
 
 Verify the actual state with `git log --oneline` and `git tag`; never trust this table over Git.
 Do not amend, rewrite or move any frozen commit or tag.
@@ -65,7 +66,8 @@ Do not amend, rewrite or move any frozen commit or tag.
   request -> dashboard approval -> redeem (single use) -> execute the STORED subject -> verify
   independently. D1 (executor claim registry) is closed.
 - V14.4 (supervised Cognitive OS) is complete and frozen: D2/D3/D4 closed, supervision gate wired into the
-  rollout, 45 tests, 8/8 mutants caught, full regression equal to baseline. Next phase: **V14.5**.
+  rollout, 45 tests, 8/8 mutants caught, full regression equal to baseline. V14.5 (state and lifecycle cleanup) is complete and frozen: bounded V8 pending plans,
+  canonical-store maintenance, lifecycle model, measurements equal to prior. Next phase: **V14.6**.
 - The working tree also contains a large amount of PRE-EXISTING user work (about 23 modified tracked
   files and 150+ untracked scratch/debug files). It is not part of any V14 phase. See section 9.
 
@@ -219,7 +221,7 @@ distinguish known baseline failures from regressions; do not modify unrelated ba
 - Dashboard-dependent suites (V14.1, V14.2, V14.3.x, V14.4) run with `.venv/Scripts/python.exe` (the
   global Starlette/FastAPI versions mismatch; documented, pre-existing).
 - V14 suites: `test_v14_1_security.py`, `test_v14_2_identity.py`, `test_v14_3_1_approvals.py`,
-  `test_v14_3_2_dashboard_approval.py`, `test_v14_3_3_approval_execution.py`, `test_v14_4_supervised_cognitive_os.py`.
+  `test_v14_3_2_dashboard_approval.py`, `test_v14_3_3_approval_execution.py`, `test_v14_4_supervised_cognitive_os.py`, `test_v14_5_lifecycle.py`.
 - Other key suites: `test_v8_authorization_path.py`, `test_v8_end_to_end_computer.py`,
   `test_v86_task_state.py`, `test_v87_task_ledger.py`, `test_doom_unified_os.py`,
   `test_v13_1_production_os.py`, `test_v13_5_unified_integration.py`, `test_doom_security_audit.py`,
@@ -311,4 +313,4 @@ frozen phase; the next phase in section 4 is current. Uncommitted V14 files (e.g
 `core/v14/supervision.py`, `test_v14_4_*.py`) mean that phase is in progress: inspect them, finish, test,
 freeze. `tools/serial_regression.py` runs the full serial regression.
 
-*Last updated at the V14.4 freeze. Next: V14.5.*
+*Last updated at the V14.5 freeze. Next: V14.6.*

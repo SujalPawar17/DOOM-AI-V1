@@ -22,6 +22,8 @@ _SECRET_NAME = re.compile(r"password|secret|token|cookie|csrf|session", re.I)
 
 _LOCK = threading.Lock()
 _PENDING: Dict[str, "_Pending"] = {}
+MAX_PENDING_PLANS = 512            # V14.5: hard bound on stashed plans held in memory
+PENDING_RETENTION_SECONDS = 600    # V14.5: terminal / expired records stay this long past expiry (replay answers)
 
 
 @dataclass
@@ -44,6 +46,17 @@ class AuthorizationClaim:
     identity: ExecutionIdentity
     authorized_plan_hash: str
     authorization_id: str
+
+
+def _prune_pending_locked(now: float) -> None:
+    """V14.5 (caller holds _LOCK): drop records that can never authorize again, then enforce the
+    hard bound by evicting the oldest records (an evicted request answers PLAN_NOT_FOUND: denied)."""
+    for pid in [k for k, r in _PENDING.items() if r.expires_at + PENDING_RETENTION_SECONDS <= now]:
+        del _PENDING[pid]
+    excess = len(_PENDING) - (MAX_PENDING_PLANS - 1)
+    if excess > 0:
+        for pid, _rec in sorted(_PENDING.items(), key=lambda kv: kv[1].created_at)[:excess]:
+            del _PENDING[pid]
 
 
 def reset_authorization_store_for_tests() -> None:
@@ -147,6 +160,7 @@ def stash_pending_plan(plan: GoalPlan, identity: ExecutionIdentity) -> Tuple[Opt
         authorization_id="",
     )
     with _LOCK:
+        _prune_pending_locked(now)
         _PENDING[pending_id] = rec
     return pending_id, "OK"
 
