@@ -63,15 +63,22 @@ Do not amend, rewrite or move any frozen commit or tag.
 
 ## 3. Current status
 
-- V14.3.3 is complete and frozen (`eae6844`): voice/console file request -> canonical approval
-  request -> dashboard approval -> redeem (single use) -> execute the STORED subject -> verify
-  independently. D1 (executor claim registry) is closed.
-- V14.4 (supervised Cognitive OS) is complete and frozen: D2/D3/D4 closed, supervision gate wired into the
-  rollout, 45 tests, 8/8 mutants caught, full regression equal to baseline. V14.5 (state and lifecycle cleanup) is complete and frozen: bounded V8 pending plans,
-  canonical-store maintenance, lifecycle model, measurements equal to prior. V14.6 (final production acceptance) is complete and frozen as "DOOM V14 final production
-  freeze". The V14 roadmap is finished; do not start a speculative V15 without an owner-scoped request.
-- The working tree also contains a large amount of PRE-EXISTING user work (about 23 modified tracked
-  files and 150+ untracked scratch/debug files). It is not part of any V14 phase. See section 9.
+**The V14 roadmap is COMPLETE and frozen.** State at the time of writing (verify with Git):
+
+- Branch `DOOM-V14-2`; the final production freeze is `268cee8` ("DOOM V14 final production freeze",
+  local tag `DOOM-V14-FINAL`); a docs-only commit `212c91c` (records the tags in this file and `AGENTS.md`)
+  follows it. Local tags `V14.4-FREEZE` (`181fd78`) and `V14.5-FREEZE` (`e2c06a8`). No upstream is configured
+  and nothing has been pushed.
+- V14.3.3 (`eae6844`): voice/console file request -> canonical approval request -> dashboard approval ->
+  redeem (single use) -> execute the STORED subject -> verify independently; D1 (executor claim registry) closed.
+- V14.4 (`181fd78`): D2/D3/D4 closed; supervised capability gate in front of the opt-in Cognitive OS; 45 tests,
+  8/8 mutants caught.
+- V14.5 (`e2c06a8`): bounded V8 pending plans, canonical-store maintenance, lifecycle model; 17 tests, 5/5 mutants.
+- V14.6 (`268cee8`): final audit tests (15), canonical acceptance report with the release inventory.
+- Regression at the final freeze: 1965 passed / 16 failed / 8 skipped / 0 errors (the 16 are the known
+  historical failures in section 7).
+- The working tree also contains PRE-EXISTING user work (23 modified tracked files and about 148 untracked
+  scratch/debug files). It is not part of any V14 phase and must stay untouched. See section 9.
 
 ## 4. Roadmap
 
@@ -248,6 +255,19 @@ distinguish known baseline failures from regressions; do not modify unrelated ba
 - Production routing: `core.commands.submit_user_input` -> V8 core by default; the unified OS is opt-in
   via `DOOM_COGNITIVE_OS=1`. Feature flags live in the local `.env` (never commit it).
 
+### Environment prerequisites (a fresh checkout needs these; none are in the repository)
+- Windows 10/11 with Git Bash/PowerShell; Python virtualenv at `.venv/` (`.venv/Scripts/python.exe`; dashboard
+  and V14 suites need it) and a global `python` for the serial runner. Install dependencies from the project's
+  requirements into the venv; never add paid services.
+- Local PostgreSQL on loopback (database `Doom`, created automatically on first import of
+  `database.postgres_db`). Credentials come ONLY from a local `.env` (copy `.env.example`, set `DB_PASSWORD`
+  and the other `DB_*` values). Without `DB_PASSWORD` database features are disabled (fail closed) and
+  DB-backed tests fail or skip. `.env` is git-ignored: never commit it, never print its values.
+- Optional local model: Ollama (`OLLAMA_URL`, `OLLAMA_MODEL`, llama3) for live-model tests; they skip without it.
+- The trusted-identity enrollment is DPAPI-based and per Windows user; tests use in-memory test enrollment.
+- Feature flags are set only in `.env` or by tests via `patch.dict`; code never sets capability flags.
+- Use a scratch directory outside the repository for temporary files and run output.
+
 ## 9. Git protection rules
 
 - Never: force push, history rewrite, `git reset --hard`, `git clean`, `git restore .`,
@@ -310,9 +330,18 @@ recommended decision.
 
 ## 14. Determining the current phase
 
-Run `git log --oneline -5` and `git status`: the newest commit message `V14.x ... freeze` is the last
-frozen phase; the next phase in section 4 is current. Uncommitted V14 files (e.g.
-`core/v14/supervision.py`, `test_v14_4_*.py`) mean that phase is in progress: inspect them, finish, test,
-freeze. `tools/serial_regression.py` runs the full serial regression.
+Run `git log --oneline -8`, `git tag` and `git status`. The newest commit message of the form
+`V14.x ... freeze` / `DOOM V14 final production freeze` is the last frozen phase.
 
-*Last updated at the V14 final production freeze. Roadmap complete.*
+- If a phase in section 4 is not yet frozen: that phase is current. Uncommitted new files of that phase
+  (a `core/v14/*.py` module or a `test_v14_<phase>*.py`) mean it is in progress: inspect them, finish, test,
+  run the full regression, freeze with the exact message from section 4.
+- If the roadmap is complete (the state described in section 3): there is NO next phase. Do not invent a V15
+  or any speculative work. Verify the repository against section 3 (HEAD, tags, regression baseline), report
+  the exact state, and wait for an owner-scoped request. Optional follow-ups the owner may authorize
+  (all need an explicit request): publish (push / push tags), a supervised trial of `DOOM_COGNITIVE_OS=1`,
+  lazy database initialization at import, investigation of the 16 historical V8 failures, a production caller
+  for DoomOS plan approvals, repository housekeeping of the untracked scratch files.
+- `tools/serial_regression.py` runs the full serial regression; section 7 lists the V14 suites.
+
+*Last updated after the V14 final production freeze and the freeze-tag documentation commit.*

@@ -1,5 +1,11 @@
 # DOOM � Agent Instructions
 
+> **Start here.** Before any DOOM development work, read `DOOM_MASTER_AUTONOMOUS_DEVELOPMENT_SPEC.md`:
+> it is the governing specification (current state, roadmap, security rules, test baseline, Git rules,
+> owner-level stop conditions). The V14 roadmap is complete and frozen (final freeze `DOOM-V14-FINAL`);
+> sections below that describe V10/V11/V12 as the "current phase" are historical. Do not start new
+> phases without an owner-scoped request.
+
 ## Current Verified Git/Version State
 The official version lineage is:
 
