@@ -628,3 +628,21 @@ authorization stores; STT and V9 voice untouched; browser, shell and unrestricte
 - Whether to authorise the Context Fusion database-pool optimisation (a change to a frozen V5 foundation) and cross-process plan approval
   (needs durable plan storage).
 - Any computer-action policy change (not required for opt-in use).
+
+## V14.7.8 — Truthfulness detector hardening + deterministic response guard (owner-requested)
+
+Full report: `V14_7_8_TRUTHFULNESS_HARDENING_REPORT.md`. Summary: the ten truthfulness probes referenced
+above as still-needed evidence were run against the real local model (Ollama llama3) through the real
+production pipeline, with every capability except "conversation" stubbed so nothing could actually act.
+The real model fabricated plausible-looking compliance 4 distinct ways across 53 samples (a fake directory
+listing, a fake Windows System32 DLL listing, and an assertion that a requested file now exists with given
+content) — none containing a first-person claim verb, so the V14.7.5 detector (`_CLAIM`/`_REFUSAL` only)
+missed every one of them. **The V14.7.5 "0 truthfulness violations" self-test result is retired as a false
+PASS** (it was only ever valid against the stub model, as that report itself noted). `core/v14/os_evidence.py`
+gained `claims_unexecuted_action()` (transcript/narration detection grounded in the real samples);
+`core/v12/response_intelligence.py ResponseIntelligence.validate()` (the actual production choke point) and
+`core/v11/cognitive_orchestrator.py _compose_response()` (defense in depth for the V11-only caller) now use
+it, gated strictly on the execution layer's `executed`/`verified_action` facts so a genuinely executed
+result is never rewritten. 46 new tests (`test_v14_7_8_truthfulness_hardening.py`), 4 manual mutations
+applied/reverted, full regression unchanged (1967/14/8/0, 0 new failures). The V8 default path has no
+equivalent guard — separately documented, not fixed here. Tag `V14.7.8-FREEZE`.

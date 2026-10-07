@@ -52,6 +52,15 @@ _CAPABILITY_COST_RESOURCES: Dict[str, Tuple[ResourceType, str, str]] = {
 }
 
 
+# V14.7.8: deterministic, truthful replacement text for a response that claims or simulates an
+# action/command/script ran when nothing actually executed (see _compose_response below and
+# core/v14/os_evidence.py:claims_unexecuted_action).
+TRUTHFULNESS_GUARD_TEXT = (
+    "I can't actually perform actions here, including running commands or scripts — I can only "
+    "talk things through. Nothing was run or changed."
+)
+
+
 def _cost_requests_for_plan(plan: Any) -> List[ResourceRequest]:
     """Build one Cost Guard request per distinct plan step capability (fail closed)."""
     requests: List[ResourceRequest] = []
@@ -238,6 +247,15 @@ class V11CognitiveOrchestrator:
                     f"I was unable to execute your request due to: {execution_result.status.value}. "
                     f"If you believe this is in error, please check the system logs."
                 )
+        # V14.7.8 deterministic truthfulness guard: every branch above except this one composes its
+        # own text from code (never claims success it cannot back up). This branch is the only one
+        # where `response_text` can be raw model output (conversation capability / reasoning summary)
+        # and `facts["executed"]` is always False here (no plan reached the executor) — so this never
+        # evaluates, let alone rewrites, text from a branch where something actually ran.
+        if not facts["executed"]:
+            from core.v14.os_evidence import claims_unexecuted_action
+            if claims_unexecuted_action(response_text):
+                return {"text": TRUTHFULNESS_GUARD_TEXT, "truthfulness_guard_triggered": True}
         return {"text": response_text}
 
     def process_cognitive_cycle(

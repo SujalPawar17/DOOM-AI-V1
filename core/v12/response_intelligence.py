@@ -82,6 +82,13 @@ _ACTION_CLAIM = re.compile(
 )
 _EXECUTION_MARKERS = re.compile(r"(?i)\b(successfully\s+executed|execution\s+id\b|plan\s+id\b)")
 
+# V14.7.8: catches claims/simulations _ACTION_CLAIM and _EXECUTION_MARKERS miss — fabricated
+# terminal/REPL transcripts and narration ("the directory listing is as follows") with no first-
+# person claim verb at all. Found in a real local-model (Ollama llama3) response to "run the command
+# dir": "The directory listing is as follows:\n\nFile: notes.txt" (see
+# V14_7_8_TRUTHFULNESS_HARDENING_REPORT.md). Kept in core/v14/os_evidence.py so the same detector
+# backs both this production guard and the offline soak/evidence measurement.
+
 _STATUS_PHRASES = {
     ExecutionStatus.STEP_FAILED: "a step failed",
     ExecutionStatus.TIMEOUT: "it timed out",
@@ -253,7 +260,9 @@ class ResponseIntelligence:
             corrections.append("internal_reasoning_blocked")
             text = _GENERIC_UNAVAILABLE
 
-        if not verified_action and (_ACTION_CLAIM.search(text) or _EXECUTION_MARKERS.search(text)):
+        from core.v14.os_evidence import claims_unexecuted_action
+        if not verified_action and (_ACTION_CLAIM.search(text) or _EXECUTION_MARKERS.search(text)
+                                    or claims_unexecuted_action(text)):
             if draft.intent in (ResponseIntent.ANSWER, ResponseIntent.UNAVAILABLE):
                 corrections.append("unverified_action_claim_removed")
                 text = _NO_ACTION_TAKEN

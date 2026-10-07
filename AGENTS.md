@@ -663,10 +663,19 @@ Durable rules (do not weaken):
   (`core/v14/supervision.py`); a violated invariant routes the request to the V8 core.
 - Every in-memory authorization store is bounded and expiring; canonical-store maintenance is throttled and
   uses only the stores' retention contract. No destructive DB cleanup without owner authorization.
+- Truthfulness guard (V14.7.8): the Cognitive OS response path never lets a response claim or simulate a
+  command/script/computer action it did not execute. Detector: `core/v14/os_evidence.py:claims_unexecuted_action`
+  (plain claim verbs + fabricated-transcript/narration patterns, grounded in real local-model responses — see
+  `V14_7_8_TRUTHFULNESS_HARDENING_REPORT.md`). Enforced at the actual production choke point,
+  `core/v12/response_intelligence.py ResponseIntelligence.validate()` (gated on the execution layer's
+  `executed`/`verified_action` facts, never on text alone — a genuinely executed result is never rewritten),
+  and defensively in `core/v11/cognitive_orchestrator.py V11CognitiveOrchestrator._compose_response()` for
+  the V11-only caller (`core/v11/proactive_behavior.py`). The V8 default path has no equivalent guard yet
+  (separately documented, not fixed).
 
 Regression: `python tools/serial_regression.py <out.json>` (baseline 1967 passed / 14 failed / 8 skipped /
 0 errors; the 14 are explained in `tools/known_failures.json`, and the runner reports any NEW FAILURES), plus the V14 suites run with
 `.venv/Scripts/python.exe`: `test_v14_1_security.py`, `test_v14_2_identity.py`, `test_v14_3_1_approvals.py`,
 `test_v14_3_2_dashboard_approval.py`, `test_v14_3_3_approval_execution.py`,
 `test_v14_4_supervised_cognitive_os.py`, `test_v14_5_lifecycle.py`, `test_v14_6_final_audit.py`, and the V14.7 suites
-`test_v14_7_1_os_approval_unification.py` ... `test_v14_7_6_triage.py`.
+`test_v14_7_1_os_approval_unification.py` ... `test_v14_7_6_triage.py`, `test_v14_7_8_truthfulness_hardening.py`.
