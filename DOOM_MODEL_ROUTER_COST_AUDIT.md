@@ -50,3 +50,7 @@ Remove the flag if either fact stops being true. The router then returns to NVID
 ## Limitations
 
 Provider terms change; the evidence date above is when it was checked. Free-plan limits and NVIDIA's "development/testing only" scope are the provider's terms, and compliance with them is the owner's attestation.
+
+## Verification note (post-freeze)
+
+Router states A (neither attested: Ollama only), B (NVIDIA only: NVIDIA -> Ollama), C (Groq only: Groq -> Ollama) and D (both: NVIDIA -> Groq -> Ollama) are covered by `test_v14_8_postfreeze.py`; timeouts, 429s, deprecated/blank models and disabled providers fall through to the next eligible provider and never to a paid one. The attestation flags are owner statements; DOOM cannot inspect billing, and nothing here claims Groq or NVIDIA are free for an arbitrary account. A live server run confirmed the default state (Ollama only, nim/groq `NOT_ELIGIBLE`). No real NVIDIA/Groq request was made.

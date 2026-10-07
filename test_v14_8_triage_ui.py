@@ -115,9 +115,9 @@ class TestTriageMatrix(unittest.TestCase):
         self.assertIn("CPU, memory and disk", text)
 
     def test_M10_file_requests_explain_the_approval_flow(self):
-        with patch("core.v14.approvals.approvals_enabled", return_value=True):
+        with patch.dict("os.environ", {"DOOM_V14_APPROVALS_ENABLED": "1"}):
             self.assertIn("Pending approvals", run("create a folder called test").text)
-        with patch("core.v14.approvals.approvals_enabled", return_value=False):
+        with patch.dict("os.environ", {"DOOM_V14_APPROVALS_ENABLED": ""}):
             self.assertIn("switched off", run("create a folder called test").text)
 
     def test_M11_a_model_that_fabricates_execution_is_replaced_by_the_truthful_text(self):

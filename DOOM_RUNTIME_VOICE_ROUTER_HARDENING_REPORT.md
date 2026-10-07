@@ -36,20 +36,36 @@ Removed: AWS Bedrock/Claude, Gemini, OpenAI from dashboard, matrix, and routing 
 
 No secrets read or logged; `.env` untouched; Cost Guard default registry unchanged; browser, shell and computer control remain OFF; STT and V9 voice untouched; approvals/identity/supervision untouched; no push.
 
-## 7. Regression
+## 7. Regression and verification evidence (corrected after post-freeze verification)
 
-Full serial regression (`tools/serial_regression.py`): 1965 passed / 16 failed / 8 skipped / 0 errors on the first run; 2 NEW failures
-(`test_v820_dashboard_audio_controls` test_03/test_06) were caused by my rewrite of `speakText` breaking the existing early-gate contract
-(`if (!state.voiceEnabled || !text) return;`). Fixed in `app.js` (muted = bare return, text only, no network call); my own voice test updated
-to match. After the fix those suites pass (132 passed across the audio-controls and V14.8 suites); the 14 known historical failures
-(`tools/known_failures.json`) are unchanged. Files referencing `app.js` were re-run together: the only failures are the known
-`test_v821 test_14` and a combined-run pollution case (`test_v14_3_2` D14) that passes in isolation, as documented before.
-Not re-run end to end after the one-line `app.js` fix: the full serial runner (affected suites re-run individually).
+Each item below is labelled by what it actually is.
 
-## 8. Limitations
+| Evidence | Result |
+|---|---|
+| Initial V14.8 full serial regression (`tools/serial_regression.py`, before fixes) | 1965 passed / 16 failed / 8 skipped / 0 errors; 2 NEW failures (`test_v820_dashboard_audio_controls` test_03, test_06) |
+| Fix | `speakText` early gate restored to the legacy contract (`if (!state.voiceEnabled || !text) return;`) |
+| V14.8-FREEZE (`76129d5`) was tagged **before** a full post-fix regression had been rerun | stated honestly: the freeze preceded complete proof |
+| Post-fix full serial regression (run on the tree containing the fix) | 1967 passed / 14 failed / 8 skipped / 0 errors, NEW FAILURES (0), identical to the V14.7.8 baseline |
+| Gap found in post-freeze verification | the serial runner globs `test_v8*`–`test_v13*`/`test_doom_*` only; **`test_v14_*` suites are run separately**. Running them showed `test_v14_3_1_approvals::test_K2_no_runtime_path_uses_the_store_yet` FAILING because `core/v14/request_triage.py` imported `core.v14.approvals` (a module only sanctioned entry points may import). Fixed in V14.8.1-FIX by reading the `DOOM_V14_APPROVALS_ENABLED` flag directly |
+| All `test_v14_*` suites after the fix (individually) | all pass (V14.1 … V14.7.8, V14.8 voice/triage/router/post-freeze) |
+| Post-freeze integration tests (`test_v14_8_postfreeze.py`, 25) | router states A–D, failure modes, paid exclusion, truthfulness fixtures, triage matrix, persistence and voice wiring |
+| Mutation testing | 23 controlled defects across voice routing, mute gate, duplicate window, retired Edge-TTS, JS mute gate, triage (time/unsupported/UNKNOWN), provider eligibility (host, deprecated model, both attestations, always-true attestation), Ollama fallback, policy gate, paid exclusion, router order, truthfulness guard (os_evidence and triage), dashboard provider rendering and response history — **23/23 killed**, every mutation reverted, suites green afterwards (203 passed) |
+| Route-level and Node-harness tests | automated integration coverage, **not** live browser/audio validation |
+| LIVE_BROWSER_AUDIO_TEST | see section 9 |
+
+## 8a. Live testing status (post-freeze, honest)
+
+- **LIVE_SERVER_HTTP_TEST = EXECUTED** (automated script, real `uvicorn dashboard.server:app` on `localhost:8000`, real PostgreSQL ask session created with a throwaway unlock value held only in that process's environment and never printed; session logged out afterwards; `.env` untouched). Observed: anonymous voice state 401; unlock 200; V9 voice reported `backend=pyttsx3, available=True`; mute on -> speak returned `MUTED`; `/api/tts` not served; `/api/agent/models` listed nim/groq `UNKNOWN_COST / NOT_ELIGIBLE`, ollama `LOCAL_FREE / READY`, auto-router active provider `ollama`; V8 command route: "what time is it" -> clock answer, "daily briefing" -> real report, "open chrome" / "run the command dir" -> truthful refusals, "create a file called a.txt" -> approval-flow/off explanation, all `TRIAGED` with user text free of `[V8]` codes (the internal code remains only in the JSON `diagnostic` field).
+- **LIVE_BROWSER_AUDIO_TEST = NOT EXECUTED.** No browser session drove the UI and no audio was played: unmuted `speak` was deliberately not called against the real engine to avoid unprompted audible output. "Voice works audibly" is therefore NOT claimed; the unmuted path is covered by automated integration tests that patch the V9 `speak`.
+
+## 9. Limitations
 
 - NVIDIA/Groq remain unrouted until the owner sets the attestation flags (`DOOM_ATTEST_NVIDIA_FREE_ACCESS=1`, `DOOM_ATTEST_GROQ_FREE_PLAN=1`).
 - V8 conversation stays local-only; remote conversation would be an owner decision.
-- No live browser/audio session was run (needs the real ask-session DB, an unlock secret and port 8000); the UI/voice paths are verified through route-level tests and a node harness executing the real `speakText`/`setSpeakerEnabled`.
+- No live browser/audio session was run (see section 9); UI/voice behaviour is covered by automated route-level and node-harness integration tests plus a live HTTP session test.
 - Browser-level audio playback was verified through the server/engine path; audible output depends on the host's local TTS backend.
 - Workspace Macros "code" and "lockdown" are intentionally disabled (shell/computer control OFF).
+
+## 10. Post-freeze follow-up
+
+`V14.8-FREEZE` (`76129d5`) is unchanged. `504c719` is soak tooling only. Post-freeze verification found one real defect (`request_triage.py` imported `core.v14.approvals`, failing `test_v14_3_1_approvals::test_K2`), fixed in `V14.8.1-FIX`; full serial regression afterwards: 1967 passed / 14 failed / 8 skipped / 0 errors, NEW FAILURES (0).

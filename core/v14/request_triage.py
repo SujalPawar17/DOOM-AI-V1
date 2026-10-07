@@ -17,6 +17,7 @@ Internal codes stay available as `diagnostic` (logs / observability), not as use
 from __future__ import annotations
 
 import datetime as _dt
+import os
 import re
 from dataclasses import dataclass
 from enum import Enum
@@ -95,11 +96,8 @@ def _clock_text(now: Optional[_dt.datetime] = None) -> str:
 
 
 def _file_text() -> str:
-    try:
-        from core.v14.approvals import approvals_enabled
-        enabled = bool(approvals_enabled())
-    except Exception:
-        enabled = False
+    # Read the flag directly: the canonical approval store must stay imported only by its sanctioned entry points.
+    enabled = os.getenv("DOOM_V14_APPROVALS_ENABLED", "").strip() == "1"
     if not enabled:
         return ("I can't create or copy files from here, and file operations are switched off in this setup. "
                 "I haven't changed anything.")
