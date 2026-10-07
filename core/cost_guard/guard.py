@@ -86,6 +86,12 @@ class CostGuard:
             if not model or model not in att.allowed_models:
                 return CostClass.UNKNOWN
 
+        # V14.8: a hosted free-tier provider is only free at its official endpoint (no look-alike or proxy hosts).
+        if att.cost_class == CostClass.FREE_TIER and request.resource_type == ResourceType.LLM and provider in ("nim", "groq"):
+            from core.v14.provider_policy import official_host_ok
+            if not official_host_ok(provider, host):
+                return CostClass.UNKNOWN
+
         return att.cost_class
 
     def decision(self, request: ResourceRequest) -> CostDecision:

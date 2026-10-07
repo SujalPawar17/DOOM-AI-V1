@@ -76,15 +76,17 @@ class ModelRouter:
             "fallback": FallbackProvider(),  # LOCAL - zero-config rule engine
         }
 
-        # Capability requirements per task type
+        # Capability requirements per task type. V14.8: "tool_calling" is no longer assumed for every task (local Ollama has
+        # none, which silently excluded it from general / coding routing and left only the rule-engine fallback); generate()
+        # adds it when the caller really passes tools.
         self.capability_requirements = {
-            "coding": ["tool_calling", "code_generation"],
-            "reasoning": ["reasoning", "tool_calling"],
-            "multi_step": ["tool_calling", "reasoning", "code_generation"],
+            "coding": ["code_generation"],
+            "reasoning": ["reasoning"],
+            "multi_step": ["reasoning", "code_generation"],
             "vision": ["vision", "tool_calling"],
             "web_research": ["web_search", "tool_calling"],
-            "fast_conversation": ["fast_inference"],
-            "general": ["tool_calling"],
+            "fast_conversation": [],
+            "general": ["reasoning"],
             "offline": ["offline"],
             "bounded_draft": ["reasoning"],
         }
@@ -109,17 +111,20 @@ class ModelRouter:
             "DISABLED": 99,
         }
 
-        # Task-aware capability priorities (ordered by suitability, not just cost)
+        # Task-aware capability priorities. V14.8 owner policy: NVIDIA -> Groq -> Ollama, among providers that are ELIGIBLE under
+        # HARD $0 (see core.v14.provider_policy). Paid providers (OpenAI, Gemini, Bedrock) are never in an automatic list.
+        # Private, context-heavy work stays local (offline / bounded_draft). Tasks that need a capability no eligible
+        # provider has (vision, web research) fail closed instead of reaching a paid provider.
         self.capability_priorities = {
-            "coding": ["nim", "groq", "ollama", "openai", "gemini"],
-            "reasoning": ["nim", "groq", "ollama", "openai", "gemini"],
-            "multi_step": ["nim", "groq", "ollama", "openai", "gemini"],
-            "vision": ["gemini", "openai", "bedrock"],
-            "web_research": ["gemini", "groq", "openai"],
-            "fast_conversation": ["groq", "nim", "ollama", "bedrock", "openai", "gemini"],
-            "general": ["nim", "groq", "ollama", "openai", "gemini"],
+            "coding": ["nim", "groq", "ollama"],
+            "reasoning": ["nim", "groq", "ollama"],
+            "multi_step": ["nim", "groq", "ollama"],
+            "vision": [],
+            "web_research": [],
+            "fast_conversation": ["nim", "groq", "ollama"],
+            "general": ["nim", "groq", "ollama"],
             "offline": ["ollama"],
-            "bounded_draft": ["ollama", "groq", "nim", "openai", "gemini"],
+            "bounded_draft": ["ollama"],
         }
 
         # Initialize provider capabilities from metadata
@@ -143,7 +148,7 @@ class ModelRouter:
     def _get_capable_providers(self, task_type: str) -> List[str]:
         """Get list of enabled, available providers that have the required capability."""
         key = (task_type or "general").lower()
-        required_caps = self.capability_requirements.get(key, ["tool_calling"])
+        required_caps = self.capability_requirements.get(key, ["reasoning"])
         priorities = self.capability_priorities.get(key, self.capability_priorities["general"])
 
         capable = []
@@ -153,6 +158,9 @@ class ModelRouter:
                 continue
             # Check enabled state first
             if not p.is_enabled():
+                continue
+            # V14.8: HARD $0 eligibility (owner attestation, official host, model not deprecated); paid = never
+            if not self._policy_allows(name, p):
                 continue
             # Check availability (configured + authenticated + healthy)
             if not p.is_available():
@@ -167,15 +175,22 @@ class ModelRouter:
         """Sort providers by cost tier (lower cost first) as tiebreaker."""
         return sorted(providers, key=lambda name: self._get_provider_cost_tier(name))
 
+    def _policy_allows(self, name: str, provider: BaseLLMProvider) -> bool:
+        from core.v14 import provider_policy
+        try:
+            return provider_policy.is_routable(name, provider)
+        except Exception:
+            return False          # fail closed
+
     def _get_routable_providers(self, task_type: str) -> List[str]:
-        """Get all routable providers for a task type, sorted by capability priority then cost tier."""
+        """Routable providers for a task type, in the approved priority order (NVIDIA -> Groq -> Ollama).
+
+        V14.8: the cost tier no longer re-sorts the list (it used to push local Ollama ahead of the owner's priority);
+        eligibility is enforced by _policy_allows and Cost Guard instead."""
         capable = self._get_capable_providers(task_type)
-        # Sort by priority first, then by cost tier
-        priorities = self.capability_priorities.get(task_type, self.capability_priorities["general"])
-        # Filter to only capable providers, maintaining priority order
-        prioritized = [name for name in priorities if name in capable]
-        # Then sort by cost tier within same priority (stable sort)
-        return self._sort_by_cost_tier(prioritized)
+        key = (task_type or "general").lower()
+        priorities = self.capability_priorities.get(key, self.capability_priorities["general"])
+        return [name for name in priorities if name in capable]
 
     def _cost_allows(self, provider: BaseLLMProvider, capability: str = "") -> bool:
         from core.cost_guard.invoke import authorize_llm_provider
@@ -240,9 +255,12 @@ class ModelRouter:
         import time as _time
 
         key = (task_type or "general").lower()
-        required_caps = self.capability_requirements.get(key, ["tool_calling"])
+        required_caps = list(self.capability_requirements.get(key, ["reasoning"]))
+        if tools:
+            required_caps.append("tool_calling")          # only providers that can call tools may receive tools
 
-        if provider_override and provider_override in self.providers and self.providers[provider_override].is_available():
+        if (provider_override and provider_override in self.providers and self._policy_allows(provider_override, self.providers[provider_override])
+                and self.providers[provider_override].is_available()):
             cascade = [provider_override] + [p for p in self._get_routable_providers(key) if p != provider_override]
         else:
             cascade = self._get_routable_providers(key)
@@ -433,31 +451,20 @@ class ModelRouter:
         return metadata
 
     def get_intelligence_matrix(self) -> List[Dict[str, Any]]:
-        """Returns comprehensive capability matrix for the System / Intelligence UI."""
-        metadata = {
-            "ollama": {"model": "Local LLaMA 3", "role": "Private Offline Reasoning", "tier": 1, "cost_tier": "LOCAL"},
-            "nim": {"model": "NVIDIA Nemotron 3 Ultra", "role": "High-Precision Reasoning & Logic", "tier": 2, "cost_tier": "FREE_TIER"},
-            "groq": {"model": "LLaMA 3.3 70B Versatile", "role": "Ultra-Fast Voice & Reflexes (~500 t/s)", "tier": 3, "cost_tier": "FREE_TIER"},
-            "bedrock": {"model": "Claude 4.6 Sonnet / Haiku", "role": "Autonomous Coding & Architecture", "tier": 4, "cost_tier": "PAID"},
-            "openai": {"model": "GPT-4o Omnimodal", "role": "Complex Problem Solving", "tier": 5, "cost_tier": "PAID"},
-            "gemini": {"model": "Gemini 2.0 Flash", "role": "Multimodal Vision & Web Research", "tier": 5, "cost_tier": "PAID"},
-            "fallback": {"model": "DOOM Rule Engine", "role": "Zero-Config Deterministic Dispatch", "tier": 6, "cost_tier": "LOCAL"}
-        }
+        """Routing view for the dashboard: ONLY the approved providers, in priority order, with their real eligibility,
+        model and availability (no decorative or stale provider cards)."""
+        from core.v14 import provider_policy
         matrix = []
-        for name, p in self.providers.items():
-            meta = metadata.get(name, {"model": name, "role": "Provider", "tier": 99, "cost_tier": "UNKNOWN"})
+        for entry in provider_policy.describe_routing(self):
             matrix.append({
-                "key": name,
-                "name": p.name,
-                "model": meta["model"],
-                "role": meta["role"],
-                "tier": meta["tier"],
-                "cost_tier": meta["cost_tier"],
-                "is_available": p.is_available(),
-                "is_enabled": p.is_enabled(),
-                "is_enabled_for_routing": p.is_enabled() and p.is_available(),
+                "key": entry["id"], "name": entry["name"], "model": entry["model"], "role": entry["role"],
+                "tier": entry["priority"], "cost_tier": entry["eligibility"],
+                "eligibility": entry["eligibility"], "status": entry["status"], "reasons": entry["reasons"],
+                "kind": entry["kind"], "host": entry["host"], "priority": entry["priority"],
+                "is_available": entry["available"], "is_enabled": entry["enabled"],
+                "is_enabled_for_routing": entry["routable"] and entry["available"],
             })
-        return sorted(matrix, key=lambda x: x["tier"])
+        return matrix
 
     def get_bedrock_status(self) -> Dict[str, Any]:
         bedrock = self.providers.get("bedrock")

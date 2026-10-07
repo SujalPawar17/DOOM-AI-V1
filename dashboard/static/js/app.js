@@ -151,6 +151,33 @@ document.addEventListener("DOMContentLoaded", () => {
         if (!responseContent) return;
         responseContent.innerHTML = renderMarkdownWithCodeFences(text);
     }
+
+    // Every assistant response (typed, spoken, quick action, mode button) is also kept in a visible history so nothing
+    // that was shown can vanish when the next status line overwrites the live response panel.
+    const responseHistory = [];
+    function recordAssistantResponse(source, text, tone) {
+        const list = document.getElementById("response-history-list");
+        const entry = { t: new Date(), source: String(source || "chat"), text: String(text || ""), tone: tone || "ok" };
+        responseHistory.unshift(entry);
+        if (responseHistory.length > 30) responseHistory.length = 30;
+        if (!list) return;
+        list.textContent = "";
+        responseHistory.forEach(h => {
+            const li = document.createElement("li");
+            li.className = "rh-item";
+            li.setAttribute("data-tone", h.tone);
+            const head = document.createElement("div");
+            head.className = "rh-head";
+            head.textContent = h.t.toLocaleTimeString() + " · " + h.source;
+            const body = document.createElement("div");
+            body.className = "rh-body";
+            body.textContent = h.text;
+            li.appendChild(head); li.appendChild(body);
+            list.appendChild(li);
+        });
+        const wrap = document.getElementById("response-history");
+        if (wrap) wrap.hidden = false;
+    }
     // ─────────────────────────────────────────────────────────────────────────
     // 1. Digital Master Clock & Uptime
     // ─────────────────────────────────────────────────────────────────────────
@@ -605,16 +632,16 @@ document.addEventListener("DOMContentLoaded", () => {
         state.voiceEnabled = !!on;
         persistAudioPrefs();
         syncSpeakerUi();
+        syncVoiceMute();                                   // server mirror (also stops anything being spoken when muting)
         if (!state.voiceEnabled) {
-            if (currentSpeechAudio) {
-                currentSpeechAudio.pause();
-                currentSpeechAudio = null;
-            }
-            if ("speechSynthesis" in window) window.speechSynthesis.cancel();
+            if (speechPollTimer) { clearTimeout(speechPollTimer); speechPollTimer = null; }
             if (state.coreState === "SPEAKING") {
                 state.coreState = "IDLE";
                 if (coreStateText) coreStateText.textContent = "DOOM ONLINE";
             }
+            setVoiceNote("Voice output muted. Text only.", "info");
+        } else {
+            setVoiceNote("Voice output on.", "ok");
         }
     }
 
@@ -637,75 +664,122 @@ document.addEventListener("DOMContentLoaded", () => {
         }
     }
 
-    function speakText(text) {
-        if (!state.voiceEnabled || !text) return;
+    let speechPollTimer = null;
 
-        const clean = text.replace(/[*#_`~]/g, "").slice(0, 300).trim();
-        const now = Date.now();
+    function setVoiceNote(msg, tone) {
+        const el = document.getElementById("voice-status");
+        if (!el) return;
+        el.textContent = msg || "";
+        el.setAttribute("data-tone", tone || "info");
+    }
 
-        // Deduplication: prevent speaking the exact same message within 6 seconds
-        if (lastSpokenText === clean && now - lastSpokenTime < 6000) {
-            console.log("[DOOM VOICE] Discarding duplicate speech request within 6s.");
-            return;
+    async function syncVoiceMute() {
+        // The browser holds the owner's choice; the server only mirrors it (never un-mutes on its own).
+        try {
+            await fetch("/api/voice/mute", {
+                method: "POST", headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ muted: !state.voiceEnabled })
+            });
+        } catch (e) { /* offline: text still works */ }
+    }
+
+    function finishSpeech() {
+        if (speechPollTimer) { clearTimeout(speechPollTimer); speechPollTimer = null; }
+        if (state.coreState === "SPEAKING") {
+            state.coreState = "IDLE";
+            if (coreStateText) coreStateText.textContent = "DOOM ONLINE";
         }
+        if (state.musicPlaying) {
+            musicAudio.volume = state.musicVolume;
+            if (synthGain && synthContext) {
+                synthGain.gain.setValueAtTime(state.musicVolume * 0.25, synthContext.currentTime);
+            }
+        }
+        // Resume hands-free listening only AFTER DOOM stopped talking (the mic must not hear DOOM).
+        if (state.handsFree && recognition && !commandInFlight) {
+            try { recognition.start(); } catch (e) {}
+        }
+    }
 
+    function explainVoiceOutcome(o) {
+        const reason = (o && o.reason) ? " (" + o.reason + ")" : "";
+        switch (o && o.status) {
+            case "UNAVAILABLE": return "Voice unavailable: no local speech engine is ready" + reason + ". Text is shown instead.";
+            case "ERROR": return "Voice error" + reason + ". Text is shown instead.";
+            default: return "Voice did not start (" + ((o && o.status) || "unknown") + "). Text is shown instead.";
+        }
+    }
+
+    function pollSpeechUntilSilent() {
+        const startedAt = Date.now();
+        let started = false;
+        const tick = async () => {
+            let speaking = false;
+            try {
+                const res = await fetch("/api/voice/state");
+                const data = await res.json();
+                speaking = !!data.speaking;
+                if (data.muted) { finishSpeech(); return; }
+            } catch (e) { finishSpeech(); return; }
+            if (speaking) started = true;
+            const waited = Date.now() - startedAt;
+            if ((started && !speaking) || (!started && waited > 2500) || waited > 120000) { finishSpeech(); return; }
+            speechPollTimer = setTimeout(tick, 350);
+        };
+        speechPollTimer = setTimeout(tick, 250);
+    }
+
+    // Speak a finished assistant response through the V9 voice (server side, local). Muted = text only, by design.
+    async function speakText(text) {
+        if (!state.voiceEnabled || !text) return;          // muted (or nothing to say): text only
+
+        const clean = String(text).replace(/[*#_`~]/g, "").slice(0, 2000).trim();
+        const now = Date.now();
+        // Deduplication: the same message is not spoken twice within 6 seconds
+        if (lastSpokenText === clean && now - lastSpokenTime < 6000) {
+            return { status: "DUPLICATE" };
+        }
         lastSpokenText = clean;
         lastSpokenTime = now;
 
-        // Cancel any browser synthesis if somehow triggered
-        if ("speechSynthesis" in window) {
-            window.speechSynthesis.cancel();
-        }
-
-        // Stop any currently playing speech immediately
-        if (currentSpeechAudio) {
-            currentSpeechAudio.pause();
-            currentSpeechAudio = null;
-        }
-
-        // Auto-Duck Music Volume while DOOM speaks
         if (state.musicPlaying) {
             musicAudio.volume = Math.min(state.musicVolume * 0.15, 0.15);
             if (synthGain && synthContext) {
                 synthGain.gain.setValueAtTime(state.musicVolume * 0.05, synthContext.currentTime);
             }
         }
-
+        if (speechPollTimer) { clearTimeout(speechPollTimer); speechPollTimer = null; }
         state.coreState = "SPEAKING";
-        coreStateText.textContent = "DOOM SPEAKING";
+        if (coreStateText) coreStateText.textContent = "DOOM SPEAKING";
 
-        const ttsUrl = `/api/tts?text=${encodeURIComponent(clean)}`;
-        const audio = new Audio(ttsUrl);
-        currentSpeechAudio = audio;
-
-        const onSpeechFinish = () => {
-            state.coreState = "IDLE";
-            coreStateText.textContent = "DOOM ONLINE";
-            currentSpeechAudio = null;
-            // Restore Music Volume
-            if (state.musicPlaying) {
-                musicAudio.volume = state.musicVolume;
-                if (synthGain && synthContext) {
-                    synthGain.gain.setValueAtTime(state.musicVolume * 0.25, synthContext.currentTime);
-                }
+        let outcome;
+        try {
+            const res = await fetch("/api/voice/speak", {
+                method: "POST", headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ text: clean })
+            });
+            outcome = await res.json().catch(() => ({}));
+            if (!res.ok) outcome = { status: "ERROR", reason: "HTTP_" + res.status };
+        } catch (e) {
+            outcome = { status: "ERROR", reason: "NETWORK" };
+        }
+        if (outcome.status === "QUEUED") {
+            setVoiceNote("", "info");
+            pollSpeechUntilSilent();
+        } else {
+            finishSpeech();
+            if (outcome.status === "MUTED" || outcome.status === "DUPLICATE" || outcome.status === "EMPTY") {
+                setVoiceNote(outcome.status === "MUTED" ? "Voice output muted. Text only." : "", "info");
+            } else {
+                setVoiceNote(explainVoiceOutcome(outcome), "warn");       // a playback failure is never silent
             }
-            // Resume hands-free listening after speech if still enabled.
-            if (state.handsFree && recognition) {
-                try { recognition.start(); } catch (e) {}
-            }
-        };
-
-        audio.onended = onSpeechFinish;
-        audio.onerror = onSpeechFinish;
-
-        audio.play().catch((e) => {
-            console.warn("Audio play blocked by browser policy until interaction:", e);
-            onSpeechFinish();
-        });
+        }
+        return outcome;
     }
 
     syncSpeakerUi();
     syncMicUi();
+    syncVoiceMute();
 
     if (btnVoiceToggle) {
         btnVoiceToggle.addEventListener("click", () => {
@@ -876,40 +950,80 @@ document.addEventListener("DOMContentLoaded", () => {
     // ─────────────────────────────────────────────────────────────────────────
     let isModeExecuting = false;
 
-    async function triggerWorkstationMode(mode) {
-        if (!mode || isModeExecuting || state.coreState === "SPEAKING") return;
+    function showMacroResult(mode, text, tone) {
+        const box = document.getElementById("macro-result");
+        const body = document.getElementById("macro-result-body");
+        const title = document.getElementById("macro-result-title");
+        if (!box || !body) return;
+        box.hidden = false;
+        box.setAttribute("data-tone", tone || "ok");
+        if (title) title.textContent = (mode ? mode.toUpperCase() : "ACTION") + " · " + new Date().toLocaleTimeString();
+        body.textContent = text;
+    }
 
+    async function triggerWorkstationMode(mode) {
+        if (!mode) return;
+        if (isModeExecuting) {
+            showMacroResult(mode, "Another action is still running. Please wait for it to finish.", "warn");
+            return;
+        }
         isModeExecuting = true;
         state.coreState = "EXECUTING";
         coreStateText.textContent = `MODE: ${mode.toUpperCase()}`;
         responseMeta.textContent = `Executing ${mode.toUpperCase()} mode...`;
         responseContent.textContent = "⚙️ Executing workstation commands and logging to PostgreSQL...";
+        showMacroResult(mode, "Working…", "info");
 
+        let finalText = "";
         try {
             const res = await fetch(`/api/modes/${mode}`, { method: "POST" });
-            const data = await res.json();
-
-            responseContent.textContent = data.response;
-            responseMeta.textContent = `Mode ${mode.toUpperCase()} active`;
-
-            speakText(data.response);
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok) {
+                const why = data.detail || data.error || ("HTTP " + res.status);
+                finalText = `${mode.toUpperCase()} could not run: ${why}`;
+                responseContent.textContent = finalText;
+                responseMeta.textContent = `Mode ${mode.toUpperCase()} failed`;
+                showMacroResult(mode, finalText, "warn");
+                recordAssistantResponse(`mode:${mode}`, finalText, "error");
+            } else {
+                finalText = (data.response && String(data.response).trim()) || `${mode.toUpperCase()} completed with no output.`;
+                responseContent.textContent = finalText;
+                responseMeta.textContent = `Mode ${mode.toUpperCase()} active`;
+                showMacroResult(mode, finalText, data.success === false ? "warn" : "ok");
+                recordAssistantResponse(`mode:${mode}`, finalText, data.success === false ? "error" : "ok");
+                speakText(finalText);
+            }
             refreshAuditLogs();
             refreshEpisodes();
         } catch (err) {
-            responseContent.textContent = `Mode error: ${err.message}`;
+            finalText = `Mode error: ${err.message}`;
+            responseContent.textContent = finalText;
+            showMacroResult(mode, finalText, "warn");
+            recordAssistantResponse(`mode:${mode}`, finalText, "error");
         } finally {
-            setTimeout(() => {
-                isModeExecuting = false;
-            }, 2500);
-            state.coreState = "IDLE";
-            coreStateText.textContent = "DOOM ONLINE";
+            isModeExecuting = false;
+            if (state.coreState !== "SPEAKING") {
+                state.coreState = "IDLE";
+                coreStateText.textContent = "DOOM ONLINE";
+            }
         }
     }
 
-    document.querySelectorAll(".mode-btn").forEach(btn => {
+    // Root cause of "System Briefing does nothing": the buttons are .macro-btn but this handler was bound to .mode-btn, so
+    // no click ever reached the backend. Read-only report modes run; modes that run system commands stay disabled
+    // (shell / computer control are OFF) and say so on screen instead of silently doing nothing.
+    const READ_ONLY_MODES = new Set(["briefing", "standup"]);
+    document.querySelectorAll(".macro-btn, .mode-btn").forEach(btn => {
         btn.addEventListener("click", () => {
             const mode = btn.getAttribute("data-mode");
-            triggerWorkstationMode(mode);
+            if (READ_ONLY_MODES.has(mode)) {
+                triggerWorkstationMode(mode);
+            } else {
+                const msg = (mode || "This action") + " runs system commands, which are switched off in this build "
+                    + "(shell and computer control are OFF). Nothing was started.";
+                showMacroResult(mode, msg, "warn");
+                recordAssistantResponse("mode:" + mode, msg, "error");
+            }
         });
     });
 
@@ -1537,10 +1651,12 @@ document.addEventListener("DOMContentLoaded", () => {
                 setResponseHtml("Waiting for explicit ASK approval.");
                 responseMeta.textContent = "APPROVAL_REQUIRED";
             } else {
-                setResponseHtml(data.response || data.error || "No response received.");
+                const shown = data.response || data.error || "No response received.";
+                setResponseHtml(shown);
                 responseMeta.textContent = data.latency_ms
                     ? `Completed in ${data.latency_ms}ms // ${data.timestamp}`
                     : (data.status || `HTTP ${res.status}`);
+                recordAssistantResponse(`you: ${goalText.slice(0, 60)}`, shown, (res && res.ok && data.ok !== false) ? "ok" : "error");
                 if (data.response) speakText(data.response);
             }
 
@@ -1551,16 +1667,18 @@ document.addEventListener("DOMContentLoaded", () => {
             responseMeta.textContent = "Execution Failed";
         } finally {
             commandInFlight = false;
-            state.coreState = "IDLE";
-            coreStateText.textContent = "DOOM ONLINE";
             if (termStatusIndicator) {
                 termStatusIndicator.textContent = "";
                 termStatusIndicator.classList.remove("active");
             }
             btnExecute.disabled = false;
             commandInput.value = "";
-            if (state.handsFree && recognition) {
-                try { recognition.start(); } catch (e) {}
+            if (state.coreState !== "SPEAKING") {          // speech in progress owns the state; finishSpeech() restores it
+                state.coreState = "IDLE";
+                coreStateText.textContent = "DOOM ONLINE";
+                if (state.handsFree && recognition) {
+                    try { recognition.start(); } catch (e) {}
+                }
             }
         }
     }
@@ -1574,6 +1692,11 @@ document.addEventListener("DOMContentLoaded", () => {
 
     document.querySelectorAll(".quick-chip").forEach(chip => {
         chip.addEventListener("click", () => {
+            const mode = chip.getAttribute("data-mode");
+            if (mode) {                                   // Briefing / Standup are real workstation actions, not V8 text intents
+                triggerWorkstationMode(mode);
+                return;
+            }
             const cmd = chip.getAttribute("data-cmd");
             commandInput.value = cmd;
             executeGoal(cmd);
@@ -1925,7 +2048,7 @@ document.addEventListener("DOMContentLoaded", () => {
     const statModelDisplay  = document.getElementById("stat-model-display");
     const statModeDisplay   = document.getElementById("stat-mode-display");
     let activeAgentMode     = "pair_programmer";
-    let activeAgentModel    = "groq";
+    let activeAgentModel    = "auto";
     let agentConversation   = [];
     let agentMsgCount       = 0;
     let agentTokenEst       = 0;
@@ -1934,16 +2057,96 @@ document.addEventListener("DOMContentLoaded", () => {
     const welcomeTs = document.getElementById("welcome-ts");
     if (welcomeTs) welcomeTs.textContent = new Date().toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'});
 
-    /* ── Model option click ── */
-    const modelLabels = { groq:"GROQ", bedrock_claude:"CLAUDE", bedrock_nova:"NOVA", gemini:"GEMINI", auto:"AUTO" };
-    document.querySelectorAll(".agent-model-option").forEach(opt => {
-        opt.addEventListener("click", () => {
-            document.querySelectorAll(".agent-model-option").forEach(o => o.classList.remove("active"));
-            opt.classList.add("active");
-            activeAgentModel = opt.dataset.model;
-            if (statModelDisplay) statModelDisplay.textContent = modelLabels[activeAgentModel] || activeAgentModel.toUpperCase();
+    /* ── Routed model panel: rendered from the REAL routing policy (/api/agent/models). Only approved providers
+       (NVIDIA -> Groq -> Ollama) ever appear; paid providers never do. Ineligible ones are shown but not selectable. ── */
+    const REASON_TEXT = {
+        OWNER_ATTESTATION_MISSING: "awaiting your $0 attestation",
+        NOT_CONFIGURED: "no API key configured",
+        ENDPOINT_NOT_OFFICIAL_HOST: "endpoint is not the official host",
+        MODEL_DEPRECATED: "configured model is deprecated",
+        NO_MODEL_CONFIGURED: "no model configured",
+        DISABLED_BY_OPERATOR: "disabled in configuration"
+    };
+    function describeEligibility(m) {
+        if (m.eligibility === "LOCAL_FREE") return "Local · $0";
+        if (m.eligibility === "FREE_ELIGIBLE") return "Free tier · owner-attested";
+        const why = (m.reasons || []).map(r => REASON_TEXT[r] || r).join(", ");
+        return "Not eligible" + (why ? ": " + why : "");
+    }
+    function modelStatusLabel(m) {
+        if (m.id === "auto") return m.status === "ACTIVE" ? "Active" : "Local";
+        if (m.status === "READY") return "Ready";
+        if (m.status === "UNAVAILABLE") return "Offline";
+        if (m.status === "DISABLED") return "Off";
+        return "Skipped";
+    }
+    function renderRoutedModels(data) {
+        const list = document.getElementById("agent-model-list");
+        if (!list || !data || !Array.isArray(data.models)) return;
+        list.textContent = "";
+        const order = data.models.slice().sort((a, b) => (a.id === "auto" ? -1 : b.id === "auto" ? 1 : a.priority - b.priority));
+        const ids = order.filter(m => m.routable).map(m => m.id);
+        if (!ids.includes(activeAgentModel)) activeAgentModel = "auto";
+        order.forEach(m => {
+            const usable = !!m.routable;
+            const row = document.createElement("div");
+            row.className = "model-option" + (m.id === activeAgentModel ? " active" : "") + (usable ? "" : " is-ineligible");
+            row.setAttribute("data-model", m.id);
+            row.setAttribute("aria-disabled", usable ? "false" : "true");
+            row.title = m.id === "auto" ? (m.desc || "") : (m.model || "") + " — " + describeEligibility(m);
+            const dot = document.createElement("span");
+            dot.className = "model-dot " + (m.id === "auto" ? "model-dot-multi" : (m.status === "READY" ? "model-dot-ok" : "model-dot-off"));
+            const info = document.createElement("div");
+            info.className = "model-info";
+            const nm = document.createElement("span");
+            nm.className = "model-name";
+            nm.textContent = (m.priority ? m.priority + ". " : "") + m.name;
+            const sub = document.createElement("span");
+            sub.className = "model-sub";
+            sub.textContent = m.id === "auto"
+                ? (m.active_provider && m.active_provider !== "fallback" ? "Now: " + m.active_provider.toUpperCase() + " · " + (m.model || "") : "Now: rule engine (no eligible model)")
+                : (m.model || "no model") + " · " + describeEligibility(m);
+            info.appendChild(nm);
+            info.appendChild(sub);
+            const badge = document.createElement("span");
+            badge.className = "model-badge " + (m.status === "READY" || m.id === "auto" ? "badge-fast" : "badge-off");
+            badge.textContent = modelStatusLabel(m);
+            row.appendChild(dot); row.appendChild(info); row.appendChild(badge);
+            list.appendChild(row);
         });
+        const label = document.getElementById("stat-model-display");
+        if (label) {
+            const cur = order.find(m => m.id === activeAgentModel) || order[0];
+            label.textContent = (cur && cur.id !== "auto") ? cur.name.toUpperCase() : "AUTO";
+        }
+    }
+    async function loadRoutedModels() {
+        try {
+            const res = await fetch("/api/agent/models");
+            if (!res.ok) throw new Error("HTTP " + res.status);
+            renderRoutedModels(await res.json());
+        } catch (e) {
+            const list = document.getElementById("agent-model-list");
+            if (list) {
+                list.textContent = "";
+                const err = document.createElement("div");
+                err.className = "model-sub";
+                err.textContent = "Routing policy unavailable (" + (e.message || "error") + "). Auto-Router will be used.";
+                list.appendChild(err);
+            }
+            activeAgentModel = "auto";
+        }
+    }
+    document.addEventListener("click", ev => {
+        const row = ev.target.closest && ev.target.closest("#agent-model-list .model-option");
+        if (!row || row.getAttribute("aria-disabled") === "true") return;
+        document.querySelectorAll("#agent-model-list .model-option").forEach(o => o.classList.remove("active"));
+        row.classList.add("active");
+        activeAgentModel = row.getAttribute("data-model") || "auto";
+        const label = document.getElementById("stat-model-display");
+        if (label) label.textContent = activeAgentModel === "auto" ? "AUTO" : activeAgentModel.toUpperCase();
     });
+    loadRoutedModels();
 
     /* ── Mode option click ── */
     const modeShortLabels = { pair_programmer:"PAIR", architect:"ARCH", debugger:"BUG", reviewer:"REV" };
@@ -2443,16 +2646,26 @@ document.addEventListener("DOMContentLoaded", () => {
             const intelData = await intelRes.json();
             const intelList = document.getElementById("cc-intelligence-list");
             if (intelList && intelData.providers) {
-                intelList.innerHTML = intelData.providers.map(p => {
-                    const dotColors = { groq: 'var(--cyan)', openai: 'var(--green)', bedrock_claude: 'var(--purple)', gemini: 'var(--amber)', ollama: '#8B9A91', fallback: 'var(--text-muted)' };
-                    const dotColor = dotColors[p.provider_id] || 'var(--text-muted)';
-                    return `<div class="intelligence-card ${p.is_available ? 'active-provider' : ''}">
-                        <span class="intel-dot" style="background:${dotColor}"></span>
-                        <span class="intel-name">${p.name}</span>
-                        <span class="intel-detail">${p.model} · ${p.role}</span>
-                        <span class="intel-status ${p.is_available ? 'active' : 'unavailable'}">${p.is_available ? 'Online' : 'Offline'}</span>
-                    </div>`;
-                }).join("");
+                intelList.textContent = "";
+                intelData.providers.forEach(p => {
+                    const card = document.createElement("div");
+                    card.className = "intelligence-card" + (p.status === "READY" ? " active-provider" : "");
+                    const dot = document.createElement("span");
+                    dot.className = "intel-dot";
+                    dot.style.background = p.status === "READY" ? "var(--green)" : "var(--text-muted)";
+                    const nm = document.createElement("span");
+                    nm.className = "intel-name";
+                    nm.textContent = (p.priority ? p.priority + ". " : "") + p.name;
+                    const detail = document.createElement("span");
+                    detail.className = "intel-detail";
+                    detail.textContent = (p.model || "") + " · " + (p.eligibility === "LOCAL_FREE" ? "Local · $0" :
+                        p.eligibility === "FREE_ELIGIBLE" ? "Free tier · owner-attested" : "Not eligible (" + (p.reasons || []).join(", ") + ")");
+                    const st = document.createElement("span");
+                    st.className = "intel-status " + (p.status === "READY" ? "active" : "unavailable");
+                    st.textContent = p.status === "READY" ? "Ready" : (p.status === "NOT_ELIGIBLE" ? "Skipped" : "Offline");
+                    card.appendChild(dot); card.appendChild(nm); card.appendChild(detail); card.appendChild(st);
+                    intelList.appendChild(card);
+                });
             }
 
             // Load Tools Registry with Risk Levels — grouped by category

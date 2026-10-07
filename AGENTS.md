@@ -679,3 +679,5 @@ Regression: `python tools/serial_regression.py <out.json>` (baseline 1967 passed
 `test_v14_3_2_dashboard_approval.py`, `test_v14_3_3_approval_execution.py`,
 `test_v14_4_supervised_cognitive_os.py`, `test_v14_5_lifecycle.py`, `test_v14_6_final_audit.py`, and the V14.7 suites
 `test_v14_7_1_os_approval_unification.py` ... `test_v14_7_6_triage.py`, `test_v14_7_8_truthfulness_hardening.py`.
+
+- Runtime/voice/router hardening (V14.8): dashboard speech goes through the local V9 engine (`core/v14/dashboard_voice.py`, `/api/voice/*`; Edge-TTS `/api/tts` is retired); bare `[V8] UNKNOWN_INTENT`-style text is replaced by `core/v14/request_triage.py` (never executes, never loosens approval); automatic model routing is `NVIDIA -> Groq -> Ollama` only among providers eligible under HARD $0 (`core/v14/provider_policy.py`; NVIDIA/Groq need the owner's `DOOM_ATTEST_NVIDIA_FREE_ACCESS=1` / `DOOM_ATTEST_GROQ_FREE_PLAN=1`, default fail-closed = Ollama only; OpenAI/Gemini/Bedrock permanently ineligible). See `DOOM_MODEL_ROUTER_COST_AUDIT.md` and `DOOM_RUNTIME_VOICE_ROUTER_HARDENING_REPORT.md`.

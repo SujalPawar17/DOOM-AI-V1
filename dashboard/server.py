@@ -627,12 +627,23 @@ async def v8_authenticated_command(request: Request):
 
     prep = prepare_v8_request(goal, identity=ident)
     if prep.plan is None:
-        return {
-            "ok": False,
-            "error": prep.status,
-            "response": f"[V8] {prep.status}" + (f": {prep.reason}" if prep.reason else ""),
-            "owner_id": ident.owner_id,
-        }
+        raw_text = f"[V8] {prep.status}" + (f": {prep.reason}" if prep.reason else "")
+        # V14.8: never show the bare internal code; keep it as `diagnostic`. Unsupported requests are refused truthfully,
+        # supported-but-unclassified ones are answered by the information-only responder (no tool, nothing executes).
+        from core.v14.request_triage import resolve_v8_text
+        resolved = await asyncio.to_thread(resolve_v8_text, goal, raw_text)
+        if resolved is not None:
+            security_audit.record("REQUEST_TRIAGE", "ALLOW", resolved.kind.value, code=prep.status, source="dashboard")
+            return {
+                "ok": True,
+                "status": "TRIAGED",
+                "kind": resolved.kind.value,
+                "diagnostic": prep.status,
+                "response": resolved.text,
+                "owner_id": ident.owner_id,
+            }
+        return {"ok": False, "error": prep.status, "response": raw_text, "diagnostic": prep.status,
+                "owner_id": ident.owner_id}
     ok_medium, medium_code = medium_computer_approvable(prep.plan)
     if ok_medium:
         pending_id, stash_err = stash_pending_plan(prep.plan, ident)
@@ -1557,52 +1568,47 @@ async def trigger_workstation_mode(request: Request, mode_name: str):
     }
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Edge-TTS Neural Voice Stream (Cached Studio RyanNeural)
+# V14.8 dashboard voice: spoken output goes through the frozen V9 voice engine (local TTS, never the cloud).
+# Output voice and microphone listening are independent states; the owner's mute is respected everywhere.
 # ─────────────────────────────────────────────────────────────────────────────
+class VoiceSpeakRequest(BaseModel):
+    text: str
+    lang: Optional[str] = None
+
+
+class VoiceMuteRequest(BaseModel):
+    muted: bool
+
+
 @app.get("/api/tts")
-async def generate_speech(text: str = Query(..., description="Text to synthesize with British Neural Voice")):
-    """Streams synthesized British Neural Voice (Edge-TTS en-GB-RyanNeural) as MP3."""
-    if not text.strip():
-        raise HTTPException(status_code=400, detail="Empty text")
+async def retired_edge_tts_endpoint():
+    """Retired in V14.8. This endpoint synthesised with Edge-TTS (a cloud service) which Cost Guard blocks under HARD $0,
+    so it only ever produced silent failures. Spoken output is POST /api/voice/speak (V9 voice engine, local)."""
+    return JSONResponse({"status": "tts_retired", "message": "Use POST /api/voice/speak (local V9 voice)."}, status_code=410)
 
-    import hashlib
-    clean_text = text.replace('"', '').replace("'", "").strip()[:400]
-    audio_dir = os.path.join(os.path.dirname(__file__), "static", "audio")
-    os.makedirs(audio_dir, exist_ok=True)
-    
-    file_hash = hashlib.md5(clean_text.encode("utf-8")).hexdigest()
-    cached_file = os.path.join(audio_dir, f"tts_{file_hash}.mp3")
 
-    if os.path.exists(cached_file) and os.path.getsize(cached_file) > 0:
-        with open(cached_file, "rb") as f:
-            return Response(content=f.read(), media_type="audio/mpeg")
+@app.get("/api/voice/state")
+async def voice_state():
+    from core.v14.dashboard_voice import get_dashboard_voice
+    return {"ok": True, **get_dashboard_voice().state()}
 
-    from core.cost_guard import CostDecisionAction, ResourceRequest, ResourceType, cost_guard
-    tts_decision = cost_guard.authorize(ResourceRequest(
-        resource_type=ResourceType.TTS,
-        provider="edge_tts",
-        capability="tts",
-        endpoint="speech.platform.bing.com",
-    ))
-    if tts_decision.action != CostDecisionAction.ALLOW:
-        return JSONResponse(
-            {"status": "tts_blocked", "message": tts_decision.reason.value},
-            status_code=503,
-        )
 
-    try:
-        import edge_tts
-        communicate = edge_tts.Communicate(clean_text, voice="en-GB-RyanNeural", rate="+10%", pitch="+0Hz")
-        await communicate.save(cached_file)
+@app.post("/api/voice/mute")
+async def voice_set_mute(req: VoiceMuteRequest):
+    """The dashboard's speaker toggle. Only the owner's explicit choice changes it; nothing here ever un-mutes by itself."""
+    from core.v14.dashboard_voice import get_dashboard_voice
+    return {"ok": True, **get_dashboard_voice().set_muted(bool(req.muted))}
 
-        if os.path.exists(cached_file):
-            with open(cached_file, "rb") as f:
-                data = f.read()
-            return Response(content=data, media_type="audio/mpeg")
-    except Exception as e:
-        print(f"[TTS ERROR] {e}")
 
-    return JSONResponse({"status": "tts_fallback", "message": "TTS stream error"}, status_code=500)
+@app.post("/api/voice/speak")
+async def voice_speak(req: VoiceSpeakRequest):
+    """Speak a dashboard response with the V9 voice. Returns a status the UI always shows (QUEUED, MUTED, UNAVAILABLE...)."""
+    from core.v14.dashboard_voice import MAX_REQUEST_CHARS, get_dashboard_voice
+    if len(req.text or "") > MAX_REQUEST_CHARS:
+        raise HTTPException(status_code=413, detail="Text too long")
+    lang = (req.lang or "").strip()[:8] or None
+    result = await asyncio.to_thread(get_dashboard_voice().speak, req.text, lang)
+    return {"ok": result.get("status") in ("QUEUED", "MUTED", "DUPLICATE", "EMPTY"), **result}
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Music & Ambient DJ Track Presets
@@ -1764,27 +1770,29 @@ class AgentTerminalRunRequest(BaseModel):
 
 @app.get("/api/agent/models")
 async def get_agent_models():
-    """Returns available AI models and active provider states."""
-    providers = model_router.get_provider_status()
-    metadata = model_router.get_intelligence_matrix()
-    # Build model list from router metadata
+    """The routing policy as it really is: only the approved providers (NVIDIA -> Groq -> Ollama), each with its real model,
+    priority, HARD $0 eligibility and availability. No decorative provider cards; paid providers never appear."""
+    from core.v14 import provider_policy
+    matrix = model_router.get_intelligence_matrix()
     models_list = []
-    for m in metadata:
+    for m in matrix:
         models_list.append({
-            "id": m["key"],
-            "name": m["name"],
-            "model": m["model"],
-            "role": m["role"],
-            "cost_tier": m["cost_tier"],
-            "speed": m.get("role", "").split("(")[-1].replace(")", "") if "(" in m.get("role", "") else "STANDARD",
-            "status": "ONLINE" if m["is_available"] and m["is_enabled"] else ("DISABLED" if not m["is_enabled"] else "STANDBY"),
-            "desc": m["role"],
-            "enabled": m["is_enabled"],
-            "available": m["is_available"],
+            "id": m["key"], "name": m["name"], "model": m["model"], "role": m["role"], "priority": m["priority"],
+            "kind": m["kind"], "eligibility": m["eligibility"], "reasons": m["reasons"], "cost_tier": m["cost_tier"],
+            "status": m["status"], "enabled": m["is_enabled"], "available": m["is_available"],
+            "routable": bool(m["is_enabled_for_routing"]), "desc": m["role"],
         })
-    # Add auto router option
-    models_list.append({"id": "auto", "name": "🔄 DOOM Auto-Router", "speed": "DYNAMIC", "status": "ACTIVE", "desc": "Autonomously routes fastest & smartest brain"})
-    return {"models": models_list, "provider_status": providers}
+    active = next((m for m in models_list if m["routable"]), None)
+    models_list.append({
+        "id": "auto", "name": "Auto-Router", "model": (active or {}).get("model", ""), "priority": 0, "kind": "AUTO",
+        "eligibility": "POLICY", "reasons": [], "cost_tier": "POLICY", "status": "ACTIVE" if active else "LOCAL_FALLBACK",
+        "enabled": True, "available": True, "routable": True,
+        "desc": "NVIDIA, then Groq, then local Ollama - only providers eligible under HARD $0",
+        "active_provider": (active or {}).get("id", "fallback"),
+    })
+    return {"models": models_list, "policy": {"order": list(provider_policy.ROUTING_ORDER), "evidence_checked_on":
+            provider_policy.EVIDENCE_CHECKED_ON, "paid_providers_excluded": sorted(provider_policy.PAID_PROVIDERS)},
+            "provider_status": {m["id"]: m["available"] for m in models_list if m["id"] != "auto"}}
 
 @app.post("/api/agent/chat")
 async def agent_chat_endpoint(req: AgentChatRequest):
@@ -1822,6 +1830,7 @@ async def agent_chat_endpoint(req: AgentChatRequest):
         # 3. Route to selected model
         selected_model_name = req.model.lower()
         raw_response = ""
+        served_by = ""
         steps = [
             {"type": "plan", "title": "Analyzing Request & Code Context", "desc": f"Mode: {req.mode.upper()} | Model: {req.model.upper()}"}
         ]
@@ -1829,15 +1838,17 @@ async def agent_chat_endpoint(req: AgentChatRequest):
         try:
             from observability.telemetry import request_scope
             with request_scope():
+                from core.v14 import provider_policy
                 if selected_model_name == "auto":
                     provider_override = None
                     steps.append({"type": "tool", "title": "DOOM Auto-Router", "desc": "Autonomous router selected best available"})
-                elif selected_model_name in model_router.providers:
+                elif selected_model_name in provider_policy.ROUTING_ORDER:
                     provider_override = selected_model_name
                     steps.append({"type": "tool", "title": "Invoked Model", "desc": f"ModelRouter override={provider_override}"})
                 else:
+                    # unknown ids and every paid provider id (openai / gemini / bedrock*) fall back to the policy router
                     provider_override = None
-                    steps.append({"type": "tool", "title": "Invoked Model", "desc": "ModelRouter auto (unknown id)"})
+                    steps.append({"type": "tool", "title": "Invoked Model", "desc": "Not an approved provider; policy router used"})
 
                 router_result = model_router.generate(
                     prompt=full_prompt,
@@ -1846,6 +1857,7 @@ async def agent_chat_endpoint(req: AgentChatRequest):
                     provider_override=provider_override,
                 )
                 raw_response = _extract_text(router_result)
+                served_by = str(getattr(router_result, "model", "") or "")[:80]
 
                 if not raw_response.strip():
                     raw_response = "[DOOM] Model returned an empty response. Please try again."
@@ -1882,6 +1894,7 @@ async def agent_chat_endpoint(req: AgentChatRequest):
         return {
             "response": raw_response,
             "model": selected_model_name,
+            "served_by": served_by,
             "mode": req.mode,
             "latency_ms": duration_ms,
             "steps": steps,

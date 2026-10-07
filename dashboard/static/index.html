@@ -93,6 +93,7 @@
                     <span class="status-dot" id="ws-status-dot"></span>
                     <span class="status-label" id="ws-status-label">Online</span>
                 </div>
+                <span class="voice-status" id="voice-status" role="status" aria-live="polite" data-tone="info"></span>
                 <button class="header-icon-btn" id="btn-voice-toggle" title="DOOM speech enabled" aria-label="DOOM speech enabled" aria-pressed="true">
                     <svg id="voice-icon-svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M19.07 4.93a10 10 0 010 14.14M15.54 8.46a5 5 0 010 7.07"/></svg>
                 </button>
@@ -110,8 +111,8 @@
         <div class="doom-telemetry" id="doom-telemetry" role="status" aria-label="DOOM telemetry">
             <span class="tm-chip" id="tm-link" data-tone="ok"><span class="tm-led" aria-hidden="true"></span><span class="tm-key">LINK</span><span class="tm-val" id="tm-link-val">ONLINE</span></span>
             <span class="tm-chip" id="tm-core" data-tone="ok"><span class="tm-led" aria-hidden="true"></span><span class="tm-key">COGNITIVE CORE</span><span class="tm-val" id="tm-core-val">IDLE</span></span>
-            <span class="tm-chip" id="tm-voice" data-tone="ok"><span class="tm-led" aria-hidden="true"></span><span class="tm-key">VOICE</span><span class="tm-val" id="tm-voice-val">ON</span></span>
-            <span class="tm-chip" id="tm-listen" data-tone="ok"><span class="tm-led" aria-hidden="true"></span><span class="tm-key">LISTEN</span><span class="tm-val" id="tm-listen-val">ON</span></span>
+            <span class="tm-chip" id="tm-voice" data-tone="ok"><span class="tm-led" aria-hidden="true"></span><span class="tm-key">VOICE OUT</span><span class="tm-val" id="tm-voice-val">ON</span></span>
+            <span class="tm-chip" id="tm-listen" data-tone="ok"><span class="tm-led" aria-hidden="true"></span><span class="tm-key">MIC IN</span><span class="tm-val" id="tm-listen-val">ON</span></span>
             <span class="tm-chip" id="tm-identity" data-tone="warn"><span class="tm-led" aria-hidden="true"></span><span class="tm-key">IDENTITY</span><span class="tm-val" id="tm-identity-val">ASK LOCKED</span></span>
             <span class="tm-spacer" aria-hidden="true"></span>
             <span class="tm-chip tm-chip-quiet" id="tm-health"><span class="tm-key">SYS</span><span class="tm-val" id="tm-health-val">--</span></span>
@@ -261,8 +262,8 @@
                         <div class="quick-actions">
                             <span class="quick-label">Quick:</span>
                             <button class="quick-chip" data-cmd="Who am I?">Who am I?</button>
-                            <button class="quick-chip" data-cmd="Daily briefing">Briefing</button>
-                            <button class="quick-chip" data-cmd="Standup report">Standup</button>
+                            <button class="quick-chip" data-cmd="Daily briefing" data-mode="briefing">Briefing</button>
+                            <button class="quick-chip" data-cmd="Standup report" data-mode="standup">Standup</button>
                             <button class="quick-chip" data-cmd="System status">System</button>
                             <button class="quick-chip" data-cmd="Take screenshot">Screenshot</button>
                         </div>
@@ -297,6 +298,11 @@
                             Standing by, Boss. Give me a command or ask a question.
                         </div>
                     </div>
+
+                    <section class="response-history" id="response-history" hidden aria-label="Recent responses">
+                        <div class="rh-title">Recent responses</div>
+                        <ul class="rh-list" id="response-history-list"></ul>
+                    </section>
 
                     <!-- Recent Activity -->
                     <div class="home-activity-section">
@@ -391,38 +397,14 @@
                     <div class="chat-sidebar">
                         <div class="sidebar-card">
                             <div class="sidebar-card-title">Routed Model</div>
-                            <div class="model-list" id="agent-model-list">
+                            <div class="model-list" id="agent-model-list" aria-live="polite">
                                 <div class="model-option active" data-model="auto">
                                     <span class="model-dot model-dot-multi"></span>
                                     <div class="model-info">
                                         <span class="model-name">Auto-Router</span>
-                                        <span class="model-sub">Capability-based</span>
+                                        <span class="model-sub">Loading routing policy…</span>
                                     </div>
-                                    <span class="model-badge badge-smart">Smart</span>
-                                </div>
-                                <div class="model-option" data-model="groq">
-                                    <span class="model-dot model-dot-cyan"></span>
-                                    <div class="model-info">
-                                        <span class="model-name">Groq LPU</span>
-                                        <span class="model-sub">LLaMA 3.3 · 500 T/s</span>
-                                    </div>
-                                    <span class="model-badge badge-fast">Fast</span>
-                                </div>
-                                <div class="model-option" data-model="bedrock_claude">
-                                    <span class="model-dot model-dot-purple"></span>
-                                    <div class="model-info">
-                                        <span class="model-name">Claude Sonnet</span>
-                                        <span class="model-sub">AWS Bedrock · Reasoning</span>
-                                    </div>
-                                    <span class="model-badge badge-deep">Deep</span>
-                                </div>
-                                <div class="model-option" data-model="gemini">
-                                    <span class="model-dot model-dot-amber"></span>
-                                    <div class="model-info">
-                                        <span class="model-name">Gemini 2.0</span>
-                                        <span class="model-sub">Google · Multimodal</span>
-                                    </div>
-                                    <span class="model-badge badge-vision">Vision</span>
+                                    <span class="model-badge badge-smart">Policy</span>
                                 </div>
                             </div>
                         </div>
@@ -812,6 +794,10 @@
                                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0110 0v4"/></svg>
                                     Lockdown
                                 </button>
+                            </div>
+                            <div class="macro-result" id="macro-result" hidden role="status" aria-live="polite" data-tone="ok">
+                                <div class="macro-result-title" id="macro-result-title"></div>
+                                <pre class="macro-result-body" id="macro-result-body"></pre>
                             </div>
                         </div>
 

@@ -27,7 +27,19 @@ def _queue_workspace_request(text: str, source: str, identity):
 
 
 def _v8_process(text: str, lang: str, source: str, identity=None) -> str:
-    return doom_core.process_request(text, lang, context={"input_source": source}, identity=identity)
+    response = doom_core.process_request(text, lang, context={"input_source": source}, identity=identity)
+    # V14.8: a bare V8 status line ("[V8] UNKNOWN_INTENT", "[V8] SESSION_UNAVAILABLE", ...) is an internal code, not an
+    # answer. Supported-but-unclassified requests get a real answer, unsupported ones a truthful refusal; nothing executes.
+    try:
+        from core.v14.request_triage import resolve_v8_text
+        resolved = resolve_v8_text(text, response)
+        if resolved is not None:
+            from core.v14 import security_audit
+            security_audit.record("REQUEST_TRIAGE", "ALLOW", resolved.kind.value, code=resolved.diagnostic, source=source)
+            return resolved.text
+    except Exception:
+        pass
+    return response
 
 
 def submit_user_input(command: str, lang: str = None, *, source: str = "text"):

@@ -94,4 +94,16 @@ def lookup_attestation(
     resource_type: ResourceType,
     provider: str,
 ) -> Optional[ResourceAttestation]:
-    return registry.get(_key(resource_type, provider))
+    att = registry.get(_key(resource_type, provider))
+    # V14.8: the ONLY way NVIDIA NIM or Groq can ever be FREE_TIER is the owner's explicit account attestation, evaluated at
+    # call time by core.v14.provider_policy (official host, configured, model not deprecated). Default: stays UNKNOWN.
+    if (att is not None and att.cost_class == CostClass.UNKNOWN and resource_type == ResourceType.LLM
+            and (provider or "").strip().lower() in ("nim", "groq")):
+        try:
+            from core.v14.provider_policy import owner_free_attestation
+            dynamic = owner_free_attestation(provider)
+        except Exception:
+            dynamic = None
+        if dynamic is not None:
+            return dynamic
+    return att
