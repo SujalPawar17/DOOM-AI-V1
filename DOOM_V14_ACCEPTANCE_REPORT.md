@@ -369,3 +369,60 @@ V14.7.2 21 passed.
 (an unconfirmed user-model confirmation left for the shared test owner by the first suite is answered instead).
 Reproduced on the V14.5-era tree. The serial runner isolates each suite in its own process, so it is unaffected;
 tracked for the V14.7.6 triage.
+
+---
+
+## V14.7.3 — Feature parity of the Cognitive OS against the V8 core
+
+**Method.** 44 golden prompts (greetings, identity, time/date, system status, memory save / recall / forget, computer,
+browser, filesystem, shell, world actions, decisions, planning, goals, ambiguous and non-English) were classified by
+the production V8 seam (`prepare_v8_request`) and run through the Cognitive OS (`DoomOS.handle_text`) with the model
+stubbed and executor adapters spied: deterministic, offline, no live DB writes. The matrix lives in
+`test_v14_7_3_feature_parity.py`.
+
+**Findings.**
+- V8 plans a real capability for exactly two natural-language intents: `SYSTEM_STATUS` -> `system_read REPORT` and
+  `MEMORY_SAVE` -> `memory_write SAVE`. Everything else V8 plans is chat (`conversation RESPOND`), and computer /
+  browser / filesystem requests produce no executable plan without a computer session or enabled capability.
+- **Parity gap (fixed).** The V10 decision engine only plans multi-step goals, so in the Cognitive OS those two intents
+  fell through to a conversational answer: "what is my cpu usage?" returned a model guess instead of the real report,
+  and "remember that ..." answered without saving anything.
+- The OS is a strict superset elsewhere: about half of the prompts are `UNKNOWN_INTENT` in the V8 seam but get a real
+  answer in the OS (greetings variants, "what can you help me with?", summaries, translations, decisions), and it
+  serves declared local connector reads ("read the file ...") that V8 cannot.
+- **Defect caught by the existing V12.6 suite during this work and fixed before freeze.** A machine-generated
+  monitoring event ("disk space low") was classified by V8 as a system-status request and executed. The bridge now
+  runs only for a typed or voice user request.
+
+**Fix: `core/v14/capability_bridge.py` + a wrap of the V12 planning stage.** For a user request the V8 classifier
+(`process_goal`) and planner (`plan_goal`) run unchanged; only a single-step, LOW-risk, approval-free plan owned by
+the requesting owner whose capability is in the allowlist (`system_read` for SYSTEM_STATUS, `memory_write` for
+MEMORY_SAVE) is handed to the normal V11 pipeline: Cost Guard -> executor -> verification -> experience. Nothing else
+is bridged; V8 disabled, any exception, any other intent or plan shape returns None (chat). Origin gate: the V12
+`process_cognitive_cycle` records whether the caller context says `input_source` is `voice` or `text` (and not a
+monitoring trigger) in a context variable that is reset after every cycle; unknown origin = no bridge. V10 and V11
+are untouched. Overhead 0.1-0.3 ms per request.
+
+**Tests** (`test_v14_7_3_feature_parity.py`, 25): V8 baseline pinned for the bridged prompts; the OS executes the same V8
+capability for them; no capability expansion over all 44 prompts (OS capabilities are a subset of the V8 plan's);
+conversational prompts answered with nothing executed; no-plan prompts execute and stash nothing; dangerous requests
+(shell, python, shutdown, delete, browser, ordering) never execute; REAL adapters: the system report is the actual
+read-only report (no model text), a memory save stores exactly the request for the owner, a rejected (sensitive) save is
+not reported as saved, Cost Guard still precedes a bridged execution, V8 disabled makes the bridge inert; bridge unit
+tests (only two intents, input validation, unsafe plan shapes - approval, non-LOW, foreign owner, two steps, foreign
+capability - planner failure, V8 disabled, module inertness, wiring limited to the V12 planning stage); origin gate
+(user origins bridged, monitoring events and unknown origins never, no leakage between cycles, reset after failure).
+Mutation checks: 7/7 caught (bridge disabled, allowlist widened to computer, safety checks skipped, wiring removed,
+allowlist widened to conversation, origin whitelist widened, origin always user).
+
+**Regression.** Full serial regression 1965 passed / 16 failed / 8 skipped / 0 errors (identical to the baseline; the
+V12.6 defect above was found by the first full run, which showed 17 failures, and fixed before freeze). V14 suites: V14.1 44,
+V14.2 38, V14.3.1 43, V14.3.2 39, V14.3.3 55, V14.4 49, V14.5 17, V14.7.1 33, V14.7.2 21, V14.7.3 25, V14.6 15 passed.
+
+**Open findings carried to later milestones.**
+- OS chat answers to action requests it cannot perform (for example "forget everything you know about me", "delete the
+  file") rely on the model not to claim success. The soak framework (V14.7.5) includes truthfulness probes with the
+  real local model.
+- Goal lifecycle phrases ("set a goal...", "mark my goal as done") are `UNKNOWN_INTENT` in the V8 plan seam in this
+  matrix (the V8 lifecycle engine acts through conversation continuity, not this seam); live parity for goal flows is
+  measured in the soak.

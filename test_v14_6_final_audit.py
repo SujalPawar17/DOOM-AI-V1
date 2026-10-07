@@ -27,7 +27,8 @@ from orchestration.conversation.respond import use_respond_provider_for_tests, r
 
 V9_FREEZE = "fb8fac938f0a411801ab2595f32d3169aec09d6b"
 V14_RUNTIME = ["core/v14/" + n for n in (
-    "approvals.py", "approvals_schema.py", "approved_actions.py", "http_boundary.py", "local_identity.py",
+    "approvals.py", "approvals_schema.py", "approved_actions.py", "capability_bridge.py", "http_boundary.py",
+    "local_identity.py",
     "security_audit.py", "supervision.py", "tool_quarantine.py", "workspace.py")]
 
 

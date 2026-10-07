@@ -126,7 +126,7 @@ in `DOOM_V14_ACCEPTANCE_REPORT.md`.
 |---|---|---|
 | 1 | V14.7.1 approval-path unification (dashboard = single approving channel for OS-stashed plans) | DONE (tag `V14.7.1-FREEZE`) |
 | 2 | V14.7.2 Cognitive OS observability (rollout state, fallback counts, latency, audit, pending approvals panel) | DONE (tag `V14.7.2-FREEZE`) |
-| 3 | V14.7.3 feature-parity audit and golden-prompt tests against the V8 core | pending |
+| 3 | V14.7.3 feature-parity audit and golden-prompt tests against the V8 core (+ capability bridge for system status / memory save) | DONE (tag `V14.7.3-FREEZE`) |
 | 4 | V14.7.4 latency characterization and safe latency/timeout behaviour | pending |
 | 5 | V14.7.5 supervised soak / evidence framework | pending |
 | 6 | V14.7.6 triage of the 16 historical V8 failures and known flakes | pending |

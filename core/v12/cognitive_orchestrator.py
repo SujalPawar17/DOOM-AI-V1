@@ -8,6 +8,7 @@ verification, V9 delivery metadata, outcome, experience) is inherited unchanged.
 
 from __future__ import annotations
 
+from contextvars import ContextVar
 from typing import Any, Dict, Optional
 
 from core.v11.cognitive_orchestrator import V11CognitiveOrchestrator
@@ -16,6 +17,12 @@ from core.v12.multimodal import (
     PerceptionNormalizer, PerceptualItem, UnifiedPerceptualContext, compose_caller_context,
 )
 from core.v12.response_intelligence import ResponseIntelligence
+
+
+# V14.7.3: the capability bridge may run only for a genuine user request (typed or voice), never for a
+# machine-generated cycle (monitoring events, proactive triggers). Fail closed: unknown origin = not a user request.
+_USER_INPUT_SOURCES = ("voice", "text")
+_USER_ORIGIN: ContextVar[bool] = ContextVar("doom_v12_user_origin", default=False)
 
 
 class V12CognitiveOrchestrator(V11CognitiveOrchestrator):
@@ -28,6 +35,25 @@ class V12CognitiveOrchestrator(V11CognitiveOrchestrator):
         self.learning = learning or AdaptiveLearning()
         self.perception = perception or UnifiedPerceptualContext()
         self.normalizer = PerceptionNormalizer()
+        # V14.7.3: V8 capability intents (system status, "remember that ...") become real V8 plans instead of
+        # chat answers. The V10 planning stage is wrapped, not replaced.
+        self._base_planning = self.planning_integration
+        self.planning_integration = self._planning_with_capabilities
+
+    def _planning_with_capabilities(self, fused_context: Any, goal_understanding: Any, reasoning_result: Any,
+                                    decision_result: Any, owner_id: str, session_id: str = "") -> Any:
+        result = self._base_planning(
+            fused_context=fused_context, goal_understanding=goal_understanding, reasoning_result=reasoning_result,
+            decision_result=decision_result, owner_id=owner_id, session_id=session_id)
+        if result.planning_required or not _USER_ORIGIN.get():
+            return result
+        try:
+            from core.v14.capability_bridge import bridged_planning_result
+            bridged = bridged_planning_result((getattr(fused_context, "context", None) or {}).get("request_raw", ""),
+                                              owner_id, session_id)
+        except Exception:
+            bridged = None
+        return bridged if bridged is not None else result
 
     def perceive(self, item: PerceptualItem) -> bool:
         """V12.4: add a normalized perceptual item to its owner+session context."""
@@ -49,12 +75,18 @@ class V12CognitiveOrchestrator(V11CognitiveOrchestrator):
             perceptual = {}
         # Priority: caller/monitoring keys > perceptual context > learned knowledge.
         merged_context = compose_caller_context(context, perceptual, learned)
-        result = super().process_cognitive_cycle(
-            user_input=user_input, owner_id=owner_id, session_id=session_id, lang=lang,
-            context=merged_context or None, project_id=project_id,
-            authorized_plan_hash=authorized_plan_hash, computer_session_id=computer_session_id,
-            approved_plan=approved_plan,
-        )
+        user_origin = (isinstance(context, dict) and context.get("input_source") in _USER_INPUT_SOURCES
+                       and not context.get("monitoring_trigger"))
+        origin_token = _USER_ORIGIN.set(bool(user_origin))
+        try:
+            result = super().process_cognitive_cycle(
+                user_input=user_input, owner_id=owner_id, session_id=session_id, lang=lang,
+                context=merged_context or None, project_id=project_id,
+                authorized_plan_hash=authorized_plan_hash, computer_session_id=computer_session_id,
+                approved_plan=approved_plan,
+            )
+        finally:
+            _USER_ORIGIN.reset(origin_token)
         result.setdefault("stages", {})["perception"] = {
             "completed": True, "percept_keys": sorted(k for k in merged_context if k.startswith("percept_"))}
         result.setdefault("stages", {})["adaptive_learning"] = self._learn_from_cycle(
