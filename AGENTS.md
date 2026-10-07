@@ -664,8 +664,9 @@ Durable rules (do not weaken):
 - Every in-memory authorization store is bounded and expiring; canonical-store maintenance is throttled and
   uses only the stores' retention contract. No destructive DB cleanup without owner authorization.
 
-Regression: `python tools/serial_regression.py <out.json>` (baseline 1965 passed / 16 failed / 8 skipped /
-0 errors; the 16 are the known historical frozen-V8 failures), plus the V14 suites run with
+Regression: `python tools/serial_regression.py <out.json>` (baseline 1967 passed / 14 failed / 8 skipped /
+0 errors; the 14 are explained in `tools/known_failures.json`, and the runner reports any NEW FAILURES), plus the V14 suites run with
 `.venv/Scripts/python.exe`: `test_v14_1_security.py`, `test_v14_2_identity.py`, `test_v14_3_1_approvals.py`,
 `test_v14_3_2_dashboard_approval.py`, `test_v14_3_3_approval_execution.py`,
-`test_v14_4_supervised_cognitive_os.py`, `test_v14_5_lifecycle.py`, `test_v14_6_final_audit.py`.
+`test_v14_4_supervised_cognitive_os.py`, `test_v14_5_lifecycle.py`, `test_v14_6_final_audit.py`, and the V14.7 suites
+`test_v14_7_1_os_approval_unification.py` ... `test_v14_7_6_triage.py`.

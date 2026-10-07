@@ -7,6 +7,7 @@ Does not touch Goal Registry, Continuity, User Model, or MEMORY_SAVE.
 from __future__ import annotations
 
 import re
+import time
 from enum import Enum
 from typing import Any, List, Optional, Sequence, Tuple
 
@@ -429,7 +430,7 @@ def _apply_confirm(owner: str, session: str, pending: Any) -> str:
     ):
         clear_experience_confirm(owner, session)
         return format_expired()
-    if float(pending.expires_at) <= __import__("time").time():
+    if float(pending.expires_at) <= time.time():
         clear_experience_confirm(owner, session)
         return format_expired()
     if pending.action != ACTION_FORGET:

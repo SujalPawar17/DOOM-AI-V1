@@ -7,6 +7,7 @@ Does not touch Goal Registry, Continuity, or MEMORY_SAVE semantics.
 from __future__ import annotations
 
 import re
+import time
 from enum import Enum
 from typing import Any, Optional, Tuple
 
@@ -560,7 +561,7 @@ def _apply_confirm(owner: str, session: str, pending: Any) -> str:
     ):
         clear_profile_confirm(owner, session)
         return format_expired()
-    if float(pending.expires_at) <= __import__("time").time():
+    if float(pending.expires_at) <= time.time():
         clear_profile_confirm(owner, session)
         return format_expired()
 

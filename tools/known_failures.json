@@ -1,0 +1,101 @@
+{
+  "version": 1,
+  "note": "Explained historical failures of the V8-V14 serial regression. A failure NOT listed here is a regression to investigate. Maintained by tools/serial_regression.py (compare_to_registry).",
+  "baseline": {
+    "passed": 1967,
+    "failed": 14,
+    "skipped": 8,
+    "error": 0,
+    "suites": 98
+  },
+  "fixed_in_v14_7_6": [
+    "test_v810_security_audit.py::TestV810SecurityAudit::test_ast_v8_packages",
+    "test_v81_goal_intent.py::TestV81SafetyScan::test_no_execution_imports"
+  ],
+  "entries": [
+    {
+      "id": "test_v812_bounded_conversation.py::TestV812BoundedConversation::test_26_prompt_allows_code_as_text_not_execution",
+      "category": "STALE_TEST",
+      "flaky": false,
+      "cause": "Asserts an old exact prompt phrase ('not execution'); the V8.17+ conversation prompt says 'no tools' and 'never claim you acted on the computer' (same intent, different wording). Prompt text is frozen V8 behaviour; the assertion is stale."
+    },
+    {
+      "id": "test_v816_reliability.py::TestV816Reliability::test_type_kernel_value_mismatch_is_not_verified",
+      "category": "OWNER_WIP",
+      "flaky": false,
+      "cause": "5 TYPE-verification tests. Dirty tree: the owner's uncommitted proactive/computer/browser/__init__.py imports a missing module proactive.computer.browser.factory (ModuleNotFoundError). Pristine commit: 4 of the 5 still fail because the committed verify kernel reports VERIFIED/SUCCESS for a TYPE with wrong or empty text (V8.16 contract not met by the committed kernel). Computer TYPE actions are approval-gated MEDIUM and need a computer session; the Cognitive OS never reaches them (bridge allowlist). Owner decision: the browser-OFF WIP and the verify kernel are the owner's files."
+    },
+    {
+      "id": "test_v816_reliability.py::TestV816Reliability::test_type_unchanged_empty_fails",
+      "category": "OWNER_WIP",
+      "flaky": false,
+      "cause": "5 TYPE-verification tests. Dirty tree: the owner's uncommitted proactive/computer/browser/__init__.py imports a missing module proactive.computer.browser.factory (ModuleNotFoundError). Pristine commit: 4 of the 5 still fail because the committed verify kernel reports VERIFIED/SUCCESS for a TYPE with wrong or empty text (V8.16 contract not met by the committed kernel). Computer TYPE actions are approval-gated MEDIUM and need a computer session; the Cognitive OS never reaches them (bridge allowlist). Owner decision: the browser-OFF WIP and the verify kernel are the owner's files."
+    },
+    {
+      "id": "test_v816_reliability.py::TestV816Reliability::test_type_value_match_success",
+      "category": "OWNER_WIP",
+      "flaky": false,
+      "cause": "5 TYPE-verification tests. Dirty tree: the owner's uncommitted proactive/computer/browser/__init__.py imports a missing module proactive.computer.browser.factory (ModuleNotFoundError). Pristine commit: 4 of the 5 still fail because the committed verify kernel reports VERIFIED/SUCCESS for a TYPE with wrong or empty text (V8.16 contract not met by the committed kernel). Computer TYPE actions are approval-gated MEDIUM and need a computer session; the Cognitive OS never reaches them (bridge allowlist). Owner decision: the browser-OFF WIP and the verify kernel are the owner's files."
+    },
+    {
+      "id": "test_v816_reliability.py::TestV816Reliability::test_type_verify_failure_consumes_and_no_retry",
+      "category": "OWNER_WIP",
+      "flaky": false,
+      "cause": "5 TYPE-verification tests. Dirty tree: the owner's uncommitted proactive/computer/browser/__init__.py imports a missing module proactive.computer.browser.factory (ModuleNotFoundError). Pristine commit: 4 of the 5 still fail because the committed verify kernel reports VERIFIED/SUCCESS for a TYPE with wrong or empty text (V8.16 contract not met by the committed kernel). Computer TYPE actions are approval-gated MEDIUM and need a computer session; the Cognitive OS never reaches them (bridge allowlist). Owner decision: the browser-OFF WIP and the verify kernel are the owner's files."
+    },
+    {
+      "id": "test_v816_reliability.py::TestV816Reliability::test_type_wrong_text_fails",
+      "category": "OWNER_WIP",
+      "flaky": false,
+      "cause": "5 TYPE-verification tests. Dirty tree: the owner's uncommitted proactive/computer/browser/__init__.py imports a missing module proactive.computer.browser.factory (ModuleNotFoundError). Pristine commit: 4 of the 5 still fail because the committed verify kernel reports VERIFIED/SUCCESS for a TYPE with wrong or empty text (V8.16 contract not met by the committed kernel). Computer TYPE actions are approval-gated MEDIUM and need a computer session; the Cognitive OS never reaches them (bridge allowlist). Owner decision: the browser-OFF WIP and the verify kernel are the owner's files."
+    },
+    {
+      "id": "test_v821_continuous_context.py::TestV821ContinuousContext::test_14_context_injection_inert",
+      "category": "BEHAVIOR_DRIFT",
+      "flaky": false,
+      "cause": "A bare 'Continue.' no longer takes the V8.21 model route with the untrusted-context prompt. On the pristine commit it is answered by the V8.24/25 plan-continuity engine, which echoes the previous user text inside a plan ('Plan for: ... rm -rf'), failing the inertness assertion (text only, nothing executes). In the owner's dirty tree the request never reaches the model (fake.last is None -> TypeError). Behaviour drift of frozen V8; not a V14 regression (failing since the first V14 baseline)."
+    },
+    {
+      "id": "test_v8241_plan_durable.py::TestV8241PlanDurable::test_12_live_regression_create_refine",
+      "category": "FLAKY_MODEL",
+      "flaky": true,
+      "cause": "test_12 is a live-model regression: when the local model is cold or slow the planner falls back to its static template ('Plan to reduce resource pressure ... Defer heavy work if needed'), which the assertion rejects. Passes when the model is warm (observed passing on the pristine commit and in the dirty tree after warm-up)."
+    },
+    {
+      "id": "test_v83_bounded_planner.py::TestV83BoundedPlanner::test_memory_read_plan",
+      "category": "STALE_TEST",
+      "flaky": false,
+      "cause": "V8.17 intentionally plans memory recall as conversation RESPOND (see _default_memory comment in orchestration/executor.py); the V8.3 tests still expect a memory_read capability."
+    },
+    {
+      "id": "test_v83_bounded_planner.py::TestV83BoundedPlanner::test_no_capability_escalation",
+      "category": "STALE_TEST",
+      "flaky": false,
+      "cause": "V8.17 intentionally plans memory recall as conversation RESPOND (see _default_memory comment in orchestration/executor.py); the V8.3 tests still expect a memory_read capability."
+    },
+    {
+      "id": "test_v8_verify_timeout.py::TestV8VerificationTimeoutAndFlag::test_fail_closed_without_matching_target",
+      "category": "OWNER_WIP",
+      "flaky": false,
+      "cause": "Same missing proactive.computer.browser.factory import from the owner's uncommitted browser changes. On the pristine commit this suite passes 5/5."
+    },
+    {
+      "id": "test_v8_verify_timeout.py::TestV8VerificationTimeoutAndFlag::test_planner_8000_ms_is_clamped_to_verify_cap",
+      "category": "OWNER_WIP",
+      "flaky": false,
+      "cause": "Same missing proactive.computer.browser.factory import from the owner's uncommitted browser changes. On the pristine commit this suite passes 5/5."
+    },
+    {
+      "id": "test_v8_verify_timeout.py::TestV8VerificationTimeoutAndFlag::test_verification_allowed_when_flag_true",
+      "category": "OWNER_WIP",
+      "flaky": false,
+      "cause": "Same missing proactive.computer.browser.factory import from the owner's uncommitted browser changes. On the pristine commit this suite passes 5/5."
+    },
+    {
+      "id": "test_v8_verify_timeout.py::TestV8VerificationTimeoutAndFlag::test_verification_blocked_when_flag_false",
+      "category": "OWNER_WIP",
+      "flaky": false,
+      "cause": "Same missing proactive.computer.browser.factory import from the owner's uncommitted browser changes. On the pristine commit this suite passes 5/5."
+    }
+  ]
+}

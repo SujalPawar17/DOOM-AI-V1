@@ -11,6 +11,7 @@ Public symbols resolve lazily via ``__getattr__``.
 
 from __future__ import annotations
 
+import sys
 from typing import Any
 
 __all__ = [
@@ -100,13 +101,28 @@ _LAZY_EXPORTS = {
 }
 
 
+def _module(qualified: str) -> Any:
+    """Load one of the fixed export modules with a static import statement. The V8 security audits forbid
+    importlib / __import__ in the V8 packages; sys.modules (not getattr) avoids a package attribute that
+    shadows a submodule name."""
+    if qualified == "orchestration.plan.continuity.detect":
+        import orchestration.plan.continuity.detect  # noqa: F401
+    elif qualified == "orchestration.plan.continuity.engine":
+        import orchestration.plan.continuity.engine  # noqa: F401
+    elif qualified == "orchestration.plan.continuity.state":
+        import orchestration.plan.continuity.state  # noqa: F401
+    elif qualified == "orchestration.plan.continuity.types":
+        import orchestration.plan.continuity.types  # noqa: F401
+    else:
+        raise AttributeError(qualified)
+    return sys.modules[qualified]
+
+
 def __getattr__(name: str) -> Any:
     target = _LAZY_EXPORTS.get(name)
     if target is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-    import importlib
-
-    value = getattr(importlib.import_module(target[0]), target[1])
+    value = getattr(_module(target[0]), target[1])
     globals()[name] = value
     return value
 

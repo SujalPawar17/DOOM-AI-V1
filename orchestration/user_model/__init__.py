@@ -6,6 +6,7 @@ Importing this package must not connect to Postgres or load proactive.
 
 from __future__ import annotations
 
+import sys
 from typing import Any
 
 __all__ = [
@@ -115,14 +116,35 @@ _LAZY = {
 }
 
 
+def _module(qualified: str) -> Any:
+    """Load one of the fixed export modules with a static import statement. The V8 security audits forbid
+    importlib / __import__ in the V8 packages; sys.modules (not getattr) avoids a package attribute that
+    shadows a submodule name."""
+    if qualified == "orchestration.user_model.config":
+        import orchestration.user_model.config  # noqa: F401
+    elif qualified == "orchestration.user_model.confirm":
+        import orchestration.user_model.confirm  # noqa: F401
+    elif qualified == "orchestration.user_model.intent":
+        import orchestration.user_model.intent  # noqa: F401
+    elif qualified == "orchestration.user_model.policy":
+        import orchestration.user_model.policy  # noqa: F401
+    elif qualified == "orchestration.user_model.projection":
+        import orchestration.user_model.projection  # noqa: F401
+    elif qualified == "orchestration.user_model.resolve":
+        import orchestration.user_model.resolve  # noqa: F401
+    elif qualified == "orchestration.user_model.store":
+        import orchestration.user_model.store  # noqa: F401
+    elif qualified == "orchestration.user_model.types":
+        import orchestration.user_model.types  # noqa: F401
+    else:
+        raise AttributeError(qualified)
+    return sys.modules[qualified]
+
+
 def __getattr__(name: str) -> Any:
     target = _LAZY.get(name)
     if target is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-    mod_name, attr = target
-    import importlib
-
-    mod = importlib.import_module(mod_name)
-    value = getattr(mod, attr)
+    value = getattr(_module(target[0]), target[1])
     globals()[name] = value
     return value

@@ -79,8 +79,8 @@ Do not amend, rewrite or move any frozen commit or tag.
 - Post-freeze fix `a2d9883` (local tag `V14.4.1-FIX`): the gate's shell-quarantine probe reads the static
   registry instead of `tool_quarantine.check()` (which wrote 4 audit events per Cognitive OS request).
   One function, 4 new tests, 5/5 mutants caught, regression unchanged. Later docs-only commits may follow it.
-- Regression at the final freeze: 1965 passed / 16 failed / 8 skipped / 0 errors (the 16 are the known
-  historical failures in section 7).
+- Regression at the V14 final freeze: 1965 passed / 16 failed / 8 skipped / 0 errors; after V14.7.6: 1967 / 14 / 8 / 0 (the 14 are the
+  registered historical failures, section 7).
 - The working tree also contains PRE-EXISTING user work (23 modified tracked files and about 148 untracked
   scratch/debug files). It is not part of any V14 phase and must stay untouched. See section 9.
 
@@ -129,7 +129,7 @@ in `DOOM_V14_ACCEPTANCE_REPORT.md`.
 | 3 | V14.7.3 feature-parity audit and golden-prompt tests against the V8 core (+ capability bridge for system status / memory save) | DONE (tag `V14.7.3-FREEZE`) |
 | 4 | V14.7.4 latency characterization and safe latency/timeout behaviour | DONE (tag `V14.7.4-FREEZE`) |
 | 5 | V14.7.5 supervised soak / evidence framework (the owner's multi-day run is still to be done) | DONE (tag `V14.7.5-FREEZE`) |
-| 6 | V14.7.6 triage of the 16 historical V8 failures and known flakes | pending |
+| 6 | V14.7.6 triage of the 16 historical V8 failures and known flakes (2 fixed, 14 explained in `tools/known_failures.json`) | DONE (tag `V14.7.6-FREEZE`) |
 | 7 | V14.7.7 readiness reassessment (the production-default decision itself is an OWNER decision) | pending |
 | 8 | computer-action policy change | only if an explicit owner decision is required |
 
@@ -266,13 +266,13 @@ distinguish known baseline failures from regressions; do not modify unrelated ba
   `test_v86_task_state.py`, `test_v87_task_ledger.py`, `test_doom_unified_os.py`,
   `test_v13_1_production_os.py`, `test_v13_5_unified_integration.py`, `test_doom_security_audit.py`,
   plus the V11/V12 commands listed in `AGENTS.md`.
-- **Authoritative baseline: 1965 passed / 16 failed / 8 skipped / 0 errors (98 suites).** Every phase must
-  reproduce exactly this (new V14 suites only add passes, never failures).
-- Known historical failures (16, pre-existing frozen-V8 drift; do not "fix" V8 to hide them):
-  `test_v816_reliability` 5, `test_v8_verify_timeout` 4, `test_v83_bounded_planner` 2,
-  `test_v810_security_audit` 1, `test_v812_bounded_conversation` 1, `test_v81_goal_intent` 1,
-  `test_v821_continuous_context` 1, `test_v8241_plan_durable` 1.
-  Also pre-existing and outside the runner: `test_v4_cognitive.py::test_12_capability_preserving_model_routing`
+- **Authoritative baseline (since V14.7.6): 1967 passed / 14 failed / 8 skipped / 0 errors (98 suites)**; it was 1965 / 16 / 8 / 0 until the two
+  importlib audit failures were fixed. Every phase must reproduce exactly this (new V14 suites only add passes, never failures).
+- The 14 remaining failures are explained one by one in `tools/known_failures.json` (stale tests, behaviour drift, the owner's
+  uncommitted browser files, one model-dependent flake). `tools/serial_regression.py` ends with `NEW FAILURES` (anything not in
+  that registry = a regression to investigate) and `FIXED KNOWN`. Do not "fix" V8 or edit frozen tests to hide a registered entry;
+  fix real code defects, and record every status change in the registry.
+- Also pre-existing and outside the runner: `test_v4_cognitive.py::test_12_capability_preserving_model_routing`
   and `::test_24_websocket_cognitive_events`.
 - Frozen suites run the real rollout under executor test hooks; supervision must not break them.
 - Known test-isolation issue (pre-existing): `test_doom_unified_os.py` followed by `test_v13_1_production_os.py` in ONE
@@ -332,7 +332,7 @@ retroactive V14.3.3 section); keep `AGENTS.md` for stable rules only.
 ## 11. Failure recovery rules
 
 Fix ordinary defects automatically: diagnose the root cause, make the smallest safe fix inside the phase
-scope, retest focused then full. Distinguish new failures from the 16 known ones. If a frozen test pins a
+scope, retest focused then full. Distinguish new failures from the registered known ones (`tools/known_failures.json`). If a frozen test pins a
 source line or behaviour, adapt the implementation, not the test. If Claude Code restarts: re-read this
 file and `AGENTS.md`, inspect Git, determine HEAD and the last frozen phase, and resume without redoing
 completed work. Do not delete data to make tests pass. No destructive DB migration or cleanup.
@@ -376,7 +376,7 @@ Run `git log --oneline -8`, `git tag` and `git status`. The newest commit messag
   or any speculative work. Verify the repository against section 3 (HEAD, tags, regression baseline), report
   the exact state, and wait for an owner-scoped request. Optional follow-ups the owner may authorize
   (all need an explicit request): publish (push / push tags), a supervised trial of `DOOM_COGNITIVE_OS=1`,
-  lazy database initialization at import, investigation of the 16 historical V8 failures, a production caller
+  lazy database initialization at import, a decision on the owner's uncommitted browser files that break 9 registered tests, a production caller
   for DoomOS plan approvals, repository housekeeping of the untracked scratch files.
 - `tools/serial_regression.py` runs the full serial regression; section 7 lists the V14 suites.
 

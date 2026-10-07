@@ -532,3 +532,46 @@ minimum count ignored, snapshot leaks text, snapshot every request, live mode ig
 
 **Regression.** Full serial regression 1965 passed / 16 failed / 8 skipped / 0 errors (identical to the baseline). V14 suites: V14.1 44, V14.2 38, V14.3.1 43,
 V14.3.2 39, V14.3.3 55, V14.4 49, V14.5 17, V14.7.1 33, V14.7.2 21, V14.7.3 25, V14.7.4 19, V14.7.5 33, V14.6 15 passed.
+
+---
+
+## V14.7.6 — Triage of the historical failures and known flakes
+
+**Method.** Each of the 16 historical failures was run alone with its traceback, then re-run on a pristine export of the committed
+tree (`git archive HEAD`), then bisected against the owner's uncommitted files (copying them into the pristine tree one by one
+and all together) to separate frozen-V8 drift from the owner's work in progress.
+
+**Result: 16 failures = 2 fixed + 14 explained** (registry: `tools/known_failures.json`, enforced by the serial runner).
+
+| Failures | Cause | Class | Action |
+|---|---|---|---|
+| `test_v810_security_audit::test_ast_v8_packages`, `test_v81_goal_intent::test_no_execution_imports` (2) | The V8.26 "import architecture hotfix" gave five V8 packages a lazy-export `__getattr__` built on `importlib` (and two modules used `__import__("time")`). The V8.10 / V8.1 security audits forbid `importlib` and `__import__` in the V8 packages. | frozen-V8 drift (code violated its own audit) | **FIXED** (code, not tests): `orchestration`, `orchestration.plan`, `.plan.continuity`, `.experience`, `.user_model` now load their fixed export modules with static `import` statements and `sys.modules`; `time` is imported normally. All 32 / 20 / 27 / 35 / 38 lazy exports resolve to the identical objects as before (tested); the packages stay lazy. |
+| `test_v812_bounded_conversation::test_26` (1) | Asserts an old exact prompt phrase ("not execution"); the current prompt says "no tools" / "never claim you acted on the computer". | stale test | documented; frozen V8 prompt text not changed |
+| `test_v83_bounded_planner` x2 | V8.17 intentionally plans memory recall as conversation RESPOND; tests still expect `memory_read`. | stale test | documented |
+| `test_v821_continuous_context::test_14` (1) | A bare "Continue." is answered by the V8.24/25 plan-continuity engine, which echoes earlier user text in a plan (text only, nothing runs); in the dirty tree it never reaches the model. | behaviour drift | documented |
+| `test_v8_verify_timeout` x4, `test_v816_reliability` x5 (9) | The owner's uncommitted `proactive/computer/browser/__init__.py` imports a module that does not exist (`proactive.computer.browser.factory`). On the pristine commit `test_v8_verify_timeout` passes 5/5 and `test_v816_reliability` fails 4: the committed verify kernel returns VERIFIED / SUCCESS for a computer TYPE with wrong or empty text. | owner WIP (+ one real V8.16 contract gap) | **owner decision**: files are the owner's; TYPE needs approval and a computer session and is unreachable from the Cognitive OS (bridge allowlist) |
+| `test_v8241_plan_durable::test_12` (1) | Live-model regression: with a cold or slow model the planner falls back to a static template that the assertion rejects. Passes when the model is warm (pristine commit and dirty tree). | model-dependent flake | documented, marked flaky |
+
+**Other known flakes (not failures of the baseline).**
+- `test_v8_authorization_path::test_17_low_plan_does_not_use_medium_path` failed once in a combined five-file run, never in isolation or
+  in the serial runner (live planner / executor timing).
+- Running `test_doom_unified_os.py` and `test_v13_1_production_os.py` in ONE process fails
+  `test_on_routes_to_cognitive_os_with_single_voice_response` (a user-model confirmation left for the shared test owner); the serial runner
+  is unaffected.
+- Host throttling (busy browsers, battery) makes timing-sensitive tests fail or crawl (the live local-model test, pipeline budget guards).
+  The V14 guards are host-scaled; always re-run a surprising timing failure on an idle host before treating it as a regression.
+- A replayed edit script once duplicated the V14.7.2 panel block in `dashboard/static/index.html` three, then five, times; restored from
+  Git and the file is kept read-only in the working tree as a tripwire (clear with `attrib -R` before a deliberate edit).
+
+**New baseline** (serial runner, 98 suites): **1967 passed / 14 failed / 8 skipped / 0 errors** (was 1965 / 16 / 8 / 0). The runner now prints
+`NEW FAILURES` (anything not in the registry = investigate) and `FIXED KNOWN` at the end.
+
+**Tests** (`test_v14_7_6_triage.py`, 17): every lazy export of the five packages is the identical object importlib would give; unknown
+names raise AttributeError; exports are cached; the package stays lazy (importing it does not load the executor); no
+importlib / `__import__` / eval / exec / forbidden import anywhere in `orchestration/**` (AST); the registry is well formed (14
+explained entries, categories, no secrets) and every registered test still exists; the runner comparison (known not new, unlisted =
+new, fixed only if the suite ran, flaky never fixed, totals, missing registry, unchanged suite selection). Mutation checks: 3/3 caught.
+
+**Regression.** Full serial regression 1967 passed / 14 failed / 8 skipped / 0 errors; `NEW FAILURES (0)`, matching the new registry baseline. V14
+suites: V14.1 44, V14.2 38, V14.3.1 43, V14.3.2 39, V14.3.3 55, V14.4 49, V14.5 17, V14.7.1 33, V14.7.2 21, V14.7.3 25, V14.7.4 19, V14.7.5 33,
+V14.7.6 17, V14.6 15 passed.

@@ -7,6 +7,7 @@ Public symbols resolve lazily via ``__getattr__``.
 
 from __future__ import annotations
 
+import sys
 from typing import Any
 
 __all__ = (
@@ -63,13 +64,30 @@ _LAZY_EXPORTS = {
 }
 
 
+def _module(qualified: str) -> Any:
+    """Load one of the fixed export modules with a static import statement. The V8 security audits forbid
+    importlib / __import__ in the V8 packages; sys.modules (not getattr) avoids a package attribute that
+    shadows a submodule name."""
+    if qualified == "orchestration.plan.analysis":
+        import orchestration.plan.analysis  # noqa: F401
+    elif qualified == "orchestration.plan.execute":
+        import orchestration.plan.execute  # noqa: F401
+    elif qualified == "orchestration.plan.modes":
+        import orchestration.plan.modes  # noqa: F401
+    elif qualified == "orchestration.plan.relevance":
+        import orchestration.plan.relevance  # noqa: F401
+    elif qualified == "orchestration.plan.types":
+        import orchestration.plan.types  # noqa: F401
+    else:
+        raise AttributeError(qualified)
+    return sys.modules[qualified]
+
+
 def __getattr__(name: str) -> Any:
     target = _LAZY_EXPORTS.get(name)
     if target is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-    import importlib
-
-    value = getattr(importlib.import_module(target[0]), target[1])
+    value = getattr(_module(target[0]), target[1])
     globals()[name] = value
     return value
 
