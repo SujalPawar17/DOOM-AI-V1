@@ -124,8 +124,8 @@ in `DOOM_V14_ACCEPTANCE_REPORT.md`.
 
 | # | Milestone | Status |
 |---|---|---|
-| 1 | V14.7.1 approval-path unification (dashboard = single approving channel for OS-stashed plans) | see git log / tags |
-| 2 | V14.7.2 Cognitive OS observability (rollout state, fallback counts, audit, pending approvals panel) | pending |
+| 1 | V14.7.1 approval-path unification (dashboard = single approving channel for OS-stashed plans) | DONE (tag `V14.7.1-FREEZE`) |
+| 2 | V14.7.2 Cognitive OS observability (rollout state, fallback counts, latency, audit, pending approvals panel) | DONE (tag `V14.7.2-FREEZE`) |
 | 3 | V14.7.3 feature-parity audit and golden-prompt tests against the V8 core | pending |
 | 4 | V14.7.4 latency characterization and safe latency/timeout behaviour | pending |
 | 5 | V14.7.5 supervised soak / evidence framework | pending |
@@ -275,6 +275,9 @@ distinguish known baseline failures from regressions; do not modify unrelated ba
   Also pre-existing and outside the runner: `test_v4_cognitive.py::test_12_capability_preserving_model_routing`
   and `::test_24_websocket_cognitive_events`.
 - Frozen suites run the real rollout under executor test hooks; supervision must not break them.
+- Known test-isolation issue (pre-existing): `test_doom_unified_os.py` followed by `test_v13_1_production_os.py` in ONE
+  pytest process fails `test_on_routes_to_cognitive_os_with_single_voice_response`; the serial runner (one process per
+  suite) is unaffected. Always run suites separately or via `tools/serial_regression.py`.
 - Live V8 task ledger: `doom_v8_tasks` and `doom_v8_task_transitions` are real user data; never clean,
   truncate or rewrite them (owner approval required). Test isolation must not write there.
 

@@ -24,10 +24,11 @@ from __future__ import annotations
 import atexit
 import os
 import threading
+from collections import deque
 import time
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Deque, Any, Callable, Dict, Optional, Tuple
 
 INIT_RETRY_BACKOFF_S = 60.0
 SAFE_FAILURE_TEXT = "I couldn't complete that safely, and I haven't retried it. Please try again."
@@ -46,6 +47,9 @@ class OSState(str, Enum):
     SHUT_DOWN = "SHUT_DOWN"
 
 
+LATENCY_WINDOW = 256        # V14.7.2: per-route rolling window of request latencies (ms), bounded
+
+
 @dataclass(frozen=True)
 class RoutedResponse:
     text: str
@@ -56,6 +60,15 @@ class RoutedResponse:
 def rollout_mode() -> RolloutMode:
     raw = os.getenv("DOOM_COGNITIVE_OS", "").strip().lower()
     return RolloutMode.ON if raw in ("1", "true", "yes", "on") else RolloutMode.OFF
+
+
+def _summarize(window: "Deque[float]") -> Dict[str, Any]:
+    values = sorted(window)
+    n = len(values)
+    if not n:
+        return {"n": 0, "p50": None, "p95": None, "max": None}
+    pick = lambda q: round(values[min(n - 1, max(0, int(-(-q * n // 1)) - 1))], 1)  # noqa: E731  (ceil(q*n)-1)
+    return {"n": n, "p50": pick(0.50), "p95": pick(0.95), "max": round(values[-1], 1)}
 
 
 class CognitiveOSRollout:
@@ -75,6 +88,8 @@ class CognitiveOSRollout:
         self._init_count = 0
         self._atexit_registered = False
         self.stats: Dict[str, int] = {"cognitive": 0, "v8": 0, "v8_fallback": 0, "cognitive_error": 0}
+        self._latency: Dict[str, Deque[float]] = {k: deque(maxlen=LATENCY_WINDOW) for k in self.stats}
+        self._last_issue = ""
 
     # -- lifecycle ---------------------------------------------------------------------
 
@@ -131,7 +146,9 @@ class CognitiveOSRollout:
         with self._lock:
             return {"mode": rollout_mode().value, "state": self._state.value, "last_error": self._last_error,
                     "init_ms": round(self._init_ms, 1) if self._init_ms is not None else None,
-                    "init_count": self._init_count, "routes": dict(self.stats)}
+                    "init_count": self._init_count, "routes": dict(self.stats),
+                    "latency_ms": {k: _summarize(v) for k, v in self._latency.items()},
+                    "last_issue": self._last_issue}
 
     # -- routing --------------------------------------------------------------------------
 
@@ -141,6 +158,20 @@ class CognitiveOSRollout:
 
     def route(self, text: str, lang: Optional[str], source: str,
               v8_handler: Callable[[str, Optional[str], str], str], identity: Any = None) -> RoutedResponse:
+        """Route one request (see _route_inner) and record its latency and any fallback/error code."""
+        t0 = time.perf_counter()
+        response = self._route_inner(text, lang, source, v8_handler, identity)
+        elapsed_ms = (time.perf_counter() - t0) * 1000
+        with self._lock:
+            window = self._latency.get(response.route)
+            if window is not None:
+                window.append(elapsed_ms)
+            if response.route in ("v8_fallback", "cognitive_error"):
+                self._last_issue = str(response.detail or "")[:48]
+        return response
+
+    def _route_inner(self, text: str, lang: Optional[str], source: str,
+                     v8_handler: Callable[[str, Optional[str], str], str], identity: Any = None) -> RoutedResponse:
         """V14.2: ``identity`` (trusted local ExecutionIdentity) scopes the DoomOS request to
         its owner and session instead of DoomOS's environment defaults."""
         if rollout_mode() is RolloutMode.OFF:

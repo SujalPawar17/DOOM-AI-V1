@@ -858,6 +858,43 @@ async def _v147_os_decide(request: Request, pending_id: str, decision: str):
             "response": reply.text}
 
 
+_OS_EVENT_NAMES = ("SUPERVISION", "OS_APPROVAL", "LEGACY_TOOL", "LOCAL_IDENTITY", "APPROVAL")
+
+
+@app.get("/api/v14/os/status")
+async def v147_os_status(request: Request):
+    """V14.7.2 observability: Cognitive OS state, route counts, latency, last issue and the supervision gate.
+    Fixed codes and numbers only (no ids, text, secrets)."""
+    owner, _session, err = _v143_owner(request)
+    if err:
+        return err
+    from core.v13.cognitive_os_rollout import RolloutMode, get_rollout, rollout_mode
+    from core.v14.supervision import check_supervision
+    mode = rollout_mode()
+    gate = check_supervision(None, require_identity=False)
+    body = {"ok": True, "mode": mode.value, "enabled": mode is not RolloutMode.OFF,
+            "supervision": {"ok": gate.ok, "violations": list(gate.violations)}}
+    if mode is not RolloutMode.OFF:
+        rollout = get_rollout()
+        body["rollout"] = rollout.status()
+        doom_os = rollout.os_if_ready()
+        body["pending_approvals"] = len(doom_os.pending_plans(owner)) if doom_os is not None else 0
+    return body
+
+
+@app.get("/api/v14/os/events")
+async def v147_os_events(request: Request, limit: int = 50):
+    """Recent security-relevant audit events (event / decision / reason / time only)."""
+    owner, _session, err = _v143_owner(request)
+    if err:
+        return err
+    from core.v14 import security_audit
+    cap = max(1, min(int(limit or 50), 200))
+    rows = [e for e in security_audit.recent() if e.get("event") in _OS_EVENT_NAMES][-cap:]
+    return {"ok": True, "events": [{"ts": e.get("ts"), "event": e.get("event"), "decision": e.get("decision"),
+                                    "reason": e.get("reason")} for e in rows]}
+
+
 @app.post("/api/v14/os/approvals/{pending_id}/approve")
 async def v147_os_approve(request: Request, pending_id: str):
     return await _v147_os_decide(request, pending_id, "approve")

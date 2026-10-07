@@ -246,6 +246,17 @@
                             <ul class="v143-list" id="v143-list"></ul>
                         </section>
 
+                        <!-- V14.7.2: Cognitive OS status + pending OS plan approvals (shown only while the OS is enabled) -->
+                        <section class="v143-approvals" id="v147-os" hidden aria-labelledby="v147-os-title">
+                            <div class="v143-head">
+                                <span class="v143-title" id="v147-os-title">Cognitive OS</span>
+                                <span class="v143-count" id="v147-count"></span>
+                            </div>
+                            <div class="v143-meta" id="v147-summary" role="status"></div>
+                            <div class="v143-status" id="v147-status" role="status" aria-live="polite"></div>
+                            <ul class="v143-list" id="v147-list"></ul>
+                        </section>
+
                         <!-- Quick Actions -->
                         <div class="quick-actions">
                             <span class="quick-label">Quick:</span>
@@ -840,5 +851,6 @@
     <script src="/js/app.js?v=4.0"></script>
     <script src="/js/doom-ui.js?v=1.0"></script>
     <script src="/js/doom-approvals.js?v=1.0"></script>
+    <script src="/js/doom-os-panel.js?v=1.0"></script>
 </body>
 </html>

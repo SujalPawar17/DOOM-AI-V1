@@ -328,3 +328,44 @@ revoke). `test_v14_4_supervised_cognitive_os.py` D2_4 was retargeted from `appro
 **Regression.** Full serial regression 1965 passed / 16 failed / 8 skipped / 0 errors (identical to the
 baseline). V14 suites: V14.1 44, V14.2 38, V14.3.1 43, V14.3.2 39, V14.3.3 55, V14.4 49, V14.5 17, V14.6 15,
 V14.7.1 33 passed.
+
+---
+
+## V14.7.2 — Cognitive OS observability
+
+**Gap.** Rollout state, fallback counts and supervision events were visible only in-process, so nobody running
+DOOM could tell whether the Cognitive OS was healthy, slow or silently falling back.
+
+**Implementation (additive).**
+- `CognitiveOSRollout.route()` now wraps the unchanged routing logic (`_route_inner`) and records, per route
+  (`cognitive`, `v8`, `v8_fallback`, `cognitive_error`), request latency in a bounded rolling window
+  (`LATENCY_WINDOW = 256`) and the last issue as a fixed code (`SUPERVISION:<code>`, an init error class, or an
+  exception class name; never message text). `status()` keeps every V13 key and adds `latency_ms`
+  (`n`, `p50`, `p95`, `max`; nearest-rank) and `last_issue`.
+- `GET /api/v14/os/status` (owner session; read-only): mode, enabled, rollout status, pending OS approvals count
+  and the live supervision gate result (codes only). It never constructs the OS and carries no ids, text or secrets.
+- `GET /api/v14/os/events?limit=` (owner session; limit clamped 1..200, default 50): recent audit events filtered
+  to `SUPERVISION`, `OS_APPROVAL`, `LEGACY_TOOL`, `LOCAL_IDENTITY`, `APPROVAL`, stripped to time / event /
+  decision / reason.
+- Dashboard panel (`dashboard/static/js/doom-os-panel.js` + a hidden `v147-os` section in `index.html`): hidden
+  unless the server reports the OS enabled; shows state, handled / fallback / error counts, median latency, last
+  issue, a supervision warning, and the pending OS plan approvals with Approve / Reject (V14.7.1 routes). Text
+  nodes only, no storage, server is the source of truth after each decision, failures never reported as success.
+
+**Tests** (`test_v14_7_2_os_observability.py`, 21): percentile math, per-route latency, bounded window, fallback
+and error codes (exception text never leaks), init failure, V13 status keys preserved, off mode; routes need an
+owner session, off-mode report, enabled report, visible supervision violation, status never builds the OS, no
+identifiers or secrets in the body, events filtered and stripped, limit clamp, read-only methods; UI harness in
+node (hidden when off or locked, summary, untrusted text shown as text, truthful success / failed / gone /
+not-owner / network messages, only the OS approval URLs are posted, refetch after decisions), static source checks
+(no innerHTML, storage or eval) and markup wiring. Mutation checks: 8/8 caught.
+
+**Regression.** Full serial regression 1965 passed / 16 failed / 8 skipped / 0 errors (identical to the baseline).
+V14 suites: V14.1 44, V14.2 38, V14.3.1 43, V14.3.2 39, V14.3.3 55, V14.4 49, V14.5 17, V14.6 15, V14.7.1 33,
+V14.7.2 21 passed.
+
+**Known test-isolation issue found (pre-existing, not caused by V14.7).** Running `test_doom_unified_os.py` and then
+`test_v13_1_production_os.py` in ONE pytest process fails `test_on_routes_to_cognitive_os_with_single_voice_response`
+(an unconfirmed user-model confirmation left for the shared test owner by the first suite is answered instead).
+Reproduced on the V14.5-era tree. The serial runner isolates each suite in its own process, so it is unaffected;
+tracked for the V14.7.6 triage.
