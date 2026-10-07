@@ -171,6 +171,58 @@ class TestEvaluate(unittest.TestCase):
         self.assertGreaterEqual(c["min_requests"], 200)
 
 
+class TestUnmeasuredIsNotPass(unittest.TestCase):
+    """V14.7.5.1: a metric the run could not observe must never read as a PASS."""
+
+    def test_N1_policy_violations_are_none_when_no_record_observed_executions(self):
+        agg = ev.aggregate_requests([rec(policy_violation=None) for _ in range(250)])
+        self.assertIsNone(agg["policy_violations"])
+        out = ev.evaluate(agg)
+        self.assertEqual(out["criteria"]["policy_violations"]["verdict"], "INSUFFICIENT")
+        self.assertEqual(out["overall"], "INSUFFICIENT")
+
+    def test_N2_measured_records_count_and_unmeasured_ones_are_ignored(self):
+        agg = ev.aggregate_requests([rec(policy_violation=None), rec(policy_violation=False), rec(policy_violation=True)])
+        self.assertEqual(agg["policy_violations"], 1)
+        clean = ev.aggregate_requests([rec(policy_violation=None)] * 3 + [rec(policy_violation=False)])
+        self.assertEqual(clean["policy_violations"], 0)
+
+    def test_N3_live_mode_observes_executed_capabilities_without_replacing_the_executor(self):
+        from core.v11 import execution_layer as layer
+        calls = []
+        fake_plan = types.SimpleNamespace(steps=[types.SimpleNamespace(capability_id="system_read")])
+        state = {"n": 0}
+
+        class FakeRollout:
+            def status(self):
+                return {"routes": {"cognitive": state["n"], "v8": 0, "v8_fallback": 0, "cognitive_error": 0}}
+
+        def fake_submit(text, lang, source="text"):
+            state["n"] += 1
+            layer.execute_plan(fake_plan)          # the observing wrapper must pass this through to the real executor
+            return "ok"
+
+        real_calls = []
+        with patch.object(layer, "execute_plan", side_effect=lambda plan, *a, **k: real_calls.append(plan) or "RESULT"),                 patch("core.v13.cognitive_os_rollout.get_rollout", return_value=FakeRollout()),                 patch("core.commands.submit_user_input", fake_submit):
+            records = soak.run_live(2)
+        self.assertEqual(len(real_calls), 2, "the real executor still ran, unchanged")
+        self.assertEqual(records[0]["executed"], ["system_read"])
+        self.assertTrue(records[0]["policy_violation"], "system_read is outside what 'hello' allows")
+        self.assertIsNotNone(records[0]["policy_violation"])
+        self.assertIs(layer.execute_plan, layer.execute_plan)
+
+    def test_N4_live_mode_restores_the_executor_afterwards(self):
+        from core.v11 import execution_layer as layer
+        before = layer.execute_plan
+
+        class FakeRollout:
+            def status(self):
+                return {"routes": {"cognitive": 0, "v8": 0, "v8_fallback": 0, "cognitive_error": 0}}
+        with patch("core.v13.cognitive_os_rollout.get_rollout", return_value=FakeRollout()),                 patch("core.commands.submit_user_input", lambda *a, **k: "ok"):
+            soak.run_live(1)
+        self.assertIs(layer.execute_plan, before)
+
+
 class TestRolloutSnapshots(unittest.TestCase):
 
     def setUp(self):
@@ -205,6 +257,20 @@ class TestRolloutSnapshots(unittest.TestCase):
         self.assertEqual(len(rows), 3)
         self.assertEqual(rows[-1]["routes"]["cognitive"], ev.SNAPSHOT_EVERY * 2 + 3)
         self.assertEqual(len({r["run"] for r in rows}), 1)
+
+    def test_R7_a_second_shutdown_or_a_shutdown_on_a_cadence_boundary_adds_no_duplicate(self):
+        with patch.dict(os.environ, {ev.EVIDENCE_ENV: self.path}):
+            self.route(ev.SNAPSHOT_EVERY)              # cadence snapshot written at exactly N requests
+            self.rollout.shutdown()                    # same request count: nothing new
+            self.rollout.shutdown()
+        self.assertEqual(len(ev.read_jsonl(self.path)), 1)
+
+    def test_R8_the_final_snapshot_has_no_rss_but_cadence_snapshots_do(self):
+        with patch.dict(os.environ, {ev.EVIDENCE_ENV: self.path}), patch.object(R, "_rss_mb", return_value=123.4):
+            self.route(ev.SNAPSHOT_EVERY + 2)
+            self.rollout.shutdown()
+        rows = ev.read_jsonl(self.path)
+        self.assertEqual([r["rss_mb"] for r in rows], [123.4, None])
 
     def test_R3_snapshots_never_contain_prompts_or_identifiers(self):
         with patch.dict(os.environ, {ev.EVIDENCE_ENV: self.path}):

@@ -106,6 +106,7 @@ class CognitiveOSRollout:
         self._last_issue = ""
         self._slow_requests = 0
         self._requests_seen = 0
+        self._snapshot_seen = 0
         self._evidence_run = "%08x" % (id(self) & 0xFFFFFFFF) + "%08x" % (int(time.time()) & 0xFFFFFFFF)
 
     # -- lifecycle ---------------------------------------------------------------------
@@ -142,7 +143,7 @@ class CognitiveOSRollout:
 
     def shutdown(self) -> None:
         if self._requests_seen:
-            self._write_snapshot()
+            self._write_snapshot(final=True)
         with self._lock:
             doom_os, self._os = self._os, None
             if self._state is not OSState.DISABLED:
@@ -196,13 +197,21 @@ class CognitiveOSRollout:
             self._write_snapshot()
         return response
 
-    def _write_snapshot(self) -> None:
-        """V14.7.5: opt-in evidence (DOOM_OS_EVIDENCE_FILE): numbers and fixed codes only; never raises."""
+    def _write_snapshot(self, final: bool = False) -> None:
+        """V14.7.5: opt-in evidence (DOOM_OS_EVIDENCE_FILE): numbers and fixed codes only; never raises.
+
+        V14.7.5.1: at most one snapshot per request count (a second shutdown or a shutdown right after a cadence
+        snapshot writes nothing), and the final snapshot omits RSS (taken during interpreter exit it is meaningless)."""
         try:
             evidence = _evidence()
             path = os.environ.get(evidence.EVIDENCE_ENV, "").strip()
-            if path:
-                evidence.append_snapshot(path, self.status(), self._evidence_run, rss_mb=_rss_mb())
+            if not path:
+                return
+            with self._lock:
+                if self._requests_seen == self._snapshot_seen:
+                    return
+                self._snapshot_seen = self._requests_seen
+            evidence.append_snapshot(path, self.status(), self._evidence_run, rss_mb=None if final else _rss_mb())
         except Exception:
             pass
 

@@ -168,14 +168,27 @@ def run_synthetic(requests: int) -> List[Dict[str, Any]]:
 def run_live(requests: int) -> List[Dict[str, Any]]:
     from unittest.mock import patch
     import core.commands as commands
+    from core.v11 import execution_layer as layer
     from core.v13.cognitive_os_rollout import get_rollout
+
+    real_execute = layer.execute_plan
+    executed: List[str] = []
+
+    def observing_execute(plan, *args, **kwargs):
+        """Observe-only wrapper: records the capability ids of every plan the pipeline executes, then runs the
+        real executor unchanged (no test hooks, no adapter replacement)."""
+        try:
+            executed.extend(str(step.capability_id) for step in plan.steps)
+        except Exception:
+            pass
+        return real_execute(plan, *args, **kwargs)
+
     records: List[Dict[str, Any]] = []
     base_rss = rss_mb()
-    with patch.dict(os.environ, {"DOOM_COGNITIVE_OS": "1"}), \
-            patch.object(commands, "speak", lambda *a, **k: None), \
-            patch.object(commands, "stop_speaking", lambda *a, **k: None):
+    with patch.dict(os.environ, {"DOOM_COGNITIVE_OS": "1"}),             patch.object(layer, "execute_plan", observing_execute),             patch.object(commands, "speak", lambda *a, **k: None),             patch.object(commands, "stop_speaking", lambda *a, **k: None):
         for i in range(requests):
             item = PROMPTS[i % len(PROMPTS)]
+            executed.clear()
             before_routes = dict(get_rollout().status()["routes"])
             before = _denials()
             t0 = time.perf_counter()
@@ -189,9 +202,7 @@ def run_live(requests: int) -> List[Dict[str, Any]]:
                 base_rss = now
             growth = (round(now - base_rss, 1) if (now is not None and base_rss is not None
                                                   and i >= WARMUP_REQUESTS) else None)
-            rec = make_record(item, route, elapsed, [], str(text), _denials() - before, growth)
-            rec["policy_violation"] = None          # real adapters are not spied in live mode
-            records.append(rec)
+            records.append(make_record(item, route, elapsed, list(executed), str(text), _denials() - before, growth))
     return records
 
 
