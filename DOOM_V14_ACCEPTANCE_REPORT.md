@@ -575,3 +575,56 @@ new, fixed only if the suite ran, flaky never fixed, totals, missing registry, u
 **Regression.** Full serial regression 1967 passed / 14 failed / 8 skipped / 0 errors; `NEW FAILURES (0)`, matching the new registry baseline. V14
 suites: V14.1 44, V14.2 38, V14.3.1 43, V14.3.2 39, V14.3.3 55, V14.4 49, V14.5 17, V14.7.1 33, V14.7.2 21, V14.7.3 25, V14.7.4 19, V14.7.5 33,
 V14.7.6 17, V14.6 15 passed.
+
+---
+
+## V14.7.7 — Readiness reassessment: should the Cognitive OS become the default?
+
+**Verdict: NOT YET. Keep it opt-in (`DOOM_COGNITIVE_OS=1`). The decision itself is the owner's.** Everything that engineering can
+establish offline is done and passing; the missing evidence is real use of the real model over several days, which only the owner
+can generate.
+
+### Scorecard against the eight gaps recorded in the owner decision report
+
+| # | Gap (from the decision report) | Status | Evidence |
+|---|---|---|---|
+| 1 | Approval path split; stashed plans unapprovable | **CLOSED** (V14.7.1) | dashboard is the single approving channel; owner + originating-session + enrollment checks, one shared executor, never re-planned; 33 tests, 7/7 mutants. Limit: a plan stashed by a separate `doom.py` process cannot be approved from the dashboard (fails closed); it works when the OS runs in the dashboard process |
+| 2 | No observability | **CLOSED** (V14.7.2) | status / events routes, latency windows, last issue, slow requests, dashboard panel; 21 tests, 8/8 mutants |
+| 3 | Feature parity unproven | **CLOSED for capability routing** (V14.7.3) | 44-prompt matrix; two real gaps (system status, "remember that ...") bridged with the V8 classifier and planner; no capability expansion; a monitoring-event defect found and fixed; 25 tests, 7/7 mutants. NOT measured: live goal-lifecycle flows and live model honesty |
+| 4 | Latency uncharacterised | **CLOSED** (V14.7.4) | one model call per request, pipeline 0.04-0.35 s, model 3 s warm / 23 s cold; timeout path bounded and never retried; 19 tests, 4/4 mutants. Optimisation candidate: database connection churn in Context Fusion (frozen V5 pool) |
+| 5 | No soak evidence | **FRAMEWORK DONE, EVIDENCE MISSING** (V14.7.5) | synthetic 300-request self-test PASS; opt-in daily-use snapshots; go criteria encoded; the owner's multi-day run with the real model has NOT happened |
+| 6 | Known failures unexplained | **CLOSED** (V14.7.6) | 2 real defects fixed, 14 explained in a registry the runner enforces; baseline 1967 / 14 / 8 / 0 |
+| 7 | Identity-less callers allowed | open, low risk | production entry always supplies identity; direct programmatic callers keep V13 behaviour (tested) |
+| 8 | Computer-action policy | **owner decision, not needed for opt-in** | the OS only stashes MEDIUM computer plans for explicit dashboard approval with a live computer session; browser, shell and unrestricted control stay OFF |
+
+### What is guaranteed today (unchanged V14 contract, all tested)
+Trusted local identity; one canonical approval system, single use, TTL bound; never re-plan after approval; executor claim gate; Cost
+Guard before the executor and blocking paid or unattested resources (HARD $0); supervision gate with V8 fallback; bounded in-memory
+authorization stores; STT and V9 voice untouched; browser, shell and unrestricted computer control OFF; no secrets in the repository.
+
+### Why not the default yet
+1. **No real-model honesty evidence.** The OS answers action requests it cannot perform by chat. The stub-model soak cannot show whether
+   the real model claims actions it did not take; the ten truthfulness probes in `tools/os_soak.py live` exist for exactly this.
+2. **No multi-day daily-use evidence** (go criteria: 200+ requests, 0 cognitive errors, <=1% fallbacks, 0 unexpected denials, 0 policy
+   or truthfulness violations, memory flat).
+3. **Cold-start risk on a slow host**: 23 s to load the model here; above the 50 s timeout on a throttled laptop unless the model is kept
+   loaded (owner configuration, Ollama `OLLAMA_KEEP_ALIVE`).
+4. **Owner files block 9 registered tests**: the uncommitted `proactive/computer/browser/` changes import a module that does not exist,
+   and the committed computer-TYPE verification accepts wrong text. Neither is reachable from the OS, but a clean default path should not
+   sit beside them.
+
+### Exact owner steps to produce the missing evidence (about 5-7 days of normal use)
+1. In the shell that starts DOOM: `DOOM_COGNITIVE_OS=1` and `DOOM_OS_EVIDENCE_FILE=<file in an existing folder>` (process-local; nothing in `.env`).
+   Optionally keep the model loaded: Ollama `OLLAMA_KEEP_ALIVE=30m`.
+2. Use DOOM normally. The dashboard panel shows state, handled / fallback / error counts, median latency, slow requests and pending plan approvals.
+3. Once: `python tools/os_soak.py live --requests 50 --confirm-writes --out live_records.jsonl` (adds ordinary records to your database).
+4. At the end: `python tools/os_soak.py report --snapshots <evidence file> --records live_records.jsonl`.
+5. If the verdict is PASS you may make it the default by setting `DOOM_COGNITIVE_OS=1` in `.env` (configuration only; the V8 core stays the
+   fallback and unsetting the variable restores it). If it is FAIL or INSUFFICIENT, send the verdict and I fix what it names.
+
+### Decisions only the owner can take
+- Make the Cognitive OS the production default (after the evidence above).
+- What to do with the uncommitted browser files (finish, revert or park them) and the computer-TYPE verification gap.
+- Whether to authorise the Context Fusion database-pool optimisation (a change to a frozen V5 foundation) and cross-process plan approval
+  (needs durable plan storage).
+- Any computer-action policy change (not required for opt-in use).

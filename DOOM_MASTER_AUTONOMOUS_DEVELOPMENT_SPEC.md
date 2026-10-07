@@ -130,8 +130,12 @@ in `DOOM_V14_ACCEPTANCE_REPORT.md`.
 | 4 | V14.7.4 latency characterization and safe latency/timeout behaviour | DONE (tag `V14.7.4-FREEZE`) |
 | 5 | V14.7.5 supervised soak / evidence framework (the owner's multi-day run is still to be done) | DONE (tag `V14.7.5-FREEZE`) |
 | 6 | V14.7.6 triage of the 16 historical V8 failures and known flakes (2 fixed, 14 explained in `tools/known_failures.json`) | DONE (tag `V14.7.6-FREEZE`) |
-| 7 | V14.7.7 readiness reassessment (the production-default decision itself is an OWNER decision) | pending |
-| 8 | computer-action policy change | only if an explicit owner decision is required |
+| 7 | V14.7.7 readiness reassessment (the production-default decision itself is an OWNER decision) | DONE: verdict NOT YET, keep opt-in (tag `V14.7.7-FREEZE`) |
+| 8 | computer-action policy change | not needed for opt-in use; only on an explicit owner decision |
+
+**Program status:** all engineering milestones are DONE. What remains is owner-generated evidence (a real-model, multi-day soak, procedure in
+`DOOM_V14_ACCEPTANCE_REPORT.md` section V14.7.7 and `DOOM_COGNITIVE_OS_TRIAL.md` section 6) and the owner decisions listed there. A fresh session
+should NOT invent more milestones: verify the repository, report the state, and act on the owner's soak verdict if one is provided.
 
 Current status of each row is authoritative in `git log --oneline` and the tags `V14.7.<n>-FREEZE`; this table
 lists intent. Owner-decision boundary for this program: enabling the Cognitive OS as the production default;
