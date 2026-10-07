@@ -646,7 +646,7 @@ Before any DOOM development work, read DOOM_MASTER_AUTONOMOUS_DEVELOPMENT_SPEC.m
 Built on frozen V8–V13 (branch DOOM-V14-2). Phases and freezes: V14.1 production security hardening,
 UI visual identity, V14.2 trusted local identity, V14.3.2 canonical approval, V14.3.3 approval execution
 and voice integration, V14.4 supervised Cognitive OS, V14.5 state and lifecycle cleanup, V14.6 final
-production freeze (local tags V14.4-FREEZE, V14.5-FREEZE, DOOM-V14-FINAL). Canonical documents: `DOOM_V14_ACCEPTANCE_REPORT.md` (per-phase evidence) and
+production freeze (local tags V14.4-FREEZE, V14.5-FREEZE, DOOM-V14-FINAL; post-freeze fix V14.4.1-FIX). Canonical documents: `DOOM_V14_ACCEPTANCE_REPORT.md` (per-phase evidence) and
 `DOOM_MASTER_AUTONOMOUS_DEVELOPMENT_SPEC.md` (governing specification and roadmap).
 
 Durable rules (do not weaken):

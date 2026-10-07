@@ -57,6 +57,7 @@ Branch history (current branch `DOOM-V14-2`; no upstream configured; local tags 
 | V14.4 | `181fd78` "V14.4 supervised Cognitive OS freeze", tag `V14.4-FREEZE` | frozen |
 | V14.5 | `e2c06a8` "V14.5 state and lifecycle cleanup freeze", tag `V14.5-FREEZE` | frozen |
 | V14.6 / V14 final | `268cee8` "DOOM V14 final production freeze", tag `DOOM-V14-FINAL` | frozen |
+| V14.4.1 (post-freeze fix) | `a2d9883` "V14.4.1 supervision gate audit-noise fix", local tag `V14.4.1-FIX` | narrow fix after the final freeze; `DOOM-V14-FINAL` is not moved |
 
 Verify the actual state with `git log --oneline` and `git tag`; never trust this table over Git.
 Do not amend, rewrite or move any frozen commit or tag.
@@ -75,6 +76,9 @@ Do not amend, rewrite or move any frozen commit or tag.
   8/8 mutants caught.
 - V14.5 (`e2c06a8`): bounded V8 pending plans, canonical-store maintenance, lifecycle model; 17 tests, 5/5 mutants.
 - V14.6 (`268cee8`): final audit tests (15), canonical acceptance report with the release inventory.
+- Post-freeze fix `a2d9883` (local tag `V14.4.1-FIX`): the gate's shell-quarantine probe reads the static
+  registry instead of `tool_quarantine.check()` (which wrote 4 audit events per Cognitive OS request).
+  One function, 4 new tests, 5/5 mutants caught, regression unchanged. Later docs-only commits may follow it.
 - Regression at the final freeze: 1965 passed / 16 failed / 8 skipped / 0 errors (the 16 are the known
   historical failures in section 7).
 - The working tree also contains PRE-EXISTING user work (23 modified tracked files and about 148 untracked
