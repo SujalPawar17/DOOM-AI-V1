@@ -54,6 +54,7 @@
                      "fallbacks " + num(routes.v8_fallback),
                      "errors " + num(routes.cognitive_error)];
         if (lat.p50 != null) parts.push("median " + Math.round(num(lat.p50)) + " ms");
+        if (num(r.slow_requests) > 0) parts.push("slow requests " + num(r.slow_requests));
         if (r.last_issue) parts.push("last issue " + String(r.last_issue).slice(0, 48));
         if (gate.ok === false) parts.push("SUPERVISION: " + (gate.violations || []).slice(0, 4).join(", "));
         return parts.join(" · ");

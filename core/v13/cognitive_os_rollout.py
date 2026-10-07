@@ -48,6 +48,7 @@ class OSState(str, Enum):
 
 
 LATENCY_WINDOW = 256        # V14.7.2: per-route rolling window of request latencies (ms), bounded
+SLOW_REQUEST_MS = 60_000      # V14.7.4: above the 50 s local-model timeout plus pipeline overhead = anomalous
 
 
 @dataclass(frozen=True)
@@ -90,6 +91,7 @@ class CognitiveOSRollout:
         self.stats: Dict[str, int] = {"cognitive": 0, "v8": 0, "v8_fallback": 0, "cognitive_error": 0}
         self._latency: Dict[str, Deque[float]] = {k: deque(maxlen=LATENCY_WINDOW) for k in self.stats}
         self._last_issue = ""
+        self._slow_requests = 0
 
     # -- lifecycle ---------------------------------------------------------------------
 
@@ -148,7 +150,8 @@ class CognitiveOSRollout:
                     "init_ms": round(self._init_ms, 1) if self._init_ms is not None else None,
                     "init_count": self._init_count, "routes": dict(self.stats),
                     "latency_ms": {k: _summarize(v) for k, v in self._latency.items()},
-                    "last_issue": self._last_issue}
+                    "last_issue": self._last_issue, "slow_requests": self._slow_requests,
+                    "slow_threshold_ms": SLOW_REQUEST_MS}
 
     # -- routing --------------------------------------------------------------------------
 
@@ -168,6 +171,8 @@ class CognitiveOSRollout:
                 window.append(elapsed_ms)
             if response.route in ("v8_fallback", "cognitive_error"):
                 self._last_issue = str(response.detail or "")[:48]
+            if elapsed_ms > SLOW_REQUEST_MS:
+                self._slow_requests += 1
         return response
 
     def _route_inner(self, text: str, lang: Optional[str], source: str,

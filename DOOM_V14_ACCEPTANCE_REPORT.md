@@ -426,3 +426,65 @@ V14.2 38, V14.3.1 43, V14.3.2 39, V14.3.3 55, V14.4 49, V14.5 17, V14.7.1 33, V1
 - Goal lifecycle phrases ("set a goal...", "mark my goal as done") are `UNKNOWN_INTENT` in the V8 plan seam in this
   matrix (the V8 lifecycle engine acts through conversation continuity, not this seam); live parity for goal flows is
   measured in the soak.
+
+---
+
+## V14.7.4 — Latency characterization and safe latency behaviour
+
+**Measurements (Intel i5-8350U laptop, local Ollama llama3; the host speed varies a lot with background load and power
+state, see the note below).**
+
+| Component | Result |
+|---|---|
+| Pipeline with cached / repeated context (`doom_performance_audit.py --cycles 1000`, model stubbed, host unthrottled) | p50 37 ms informational, 48 ms plan success, 36 ms approval, 27 ms connector; p95 54-80 ms; 20 cycles/s; 0 duplicate actions; RSS 158 -> 174 MB; threads 2 / 3 / 2 |
+| Pipeline with NOVEL prompts (cache miss, host about 2.5x the reference) | about 0.35 s per request: Context Fusion is ~85% of it (~0.31 s), response generation ~0.05 s, every other stage ~1 ms |
+| Model, cold start (first call after the model was unloaded) | 23.0 s |
+| Model, warm, tiny prompt and 8 output tokens | p50 3.07 s (min 2.98 s, max 3.09 s) |
+| Model calls per conversational request | exactly 1 (same prompt and 473-character system prompt as V8) |
+| Plan-executing requests (system status, memory save) | 0 model calls |
+| `init_ms` of the OS | about 240 ms (first request only) |
+
+**Where the pipeline time goes (profiled).** In Context Fusion, about 80% of the time is `psycopg2.connect`: the V5 database
+manager's `SimpleConnectionPool(minconn=1, maxconn=10)` keeps only one idle connection, and Context Fusion fetches its ~11
+sources in parallel, so connections beyond the first are closed on release and reopened on the next request (10 new
+connections per 6 requests, ~100-160 ms each on this host). It costs roughly 0.1-0.3 s per novel request, about 5% of a
+typical model answer. It was NOT changed here: `database/postgres_db.py` is a frozen V5 foundation, an experiment with a
+larger `minconn` gave noisy, inconclusive numbers, and the benefit does not justify the risk in this milestone.
+Recorded as a candidate optimisation for the readiness reassessment (V14.7.7).
+
+End-to-end latency is therefore the model's latency plus roughly 0.05-0.35 s of pipeline time; the Cognitive OS adds no model
+calls. The 13-35 s per prompt in the supervised trial was the model (full-length answers, a throttled host, and a cold
+start), not the OS pipeline. Host note: during this milestone a busy-loop probe varied from 211 ms to 4 s on the same
+machine depending on browser/Teams load and power state; timing-sensitive tests (the live local-model test, the pipeline
+budget guard) are therefore host-scaled or only meaningful on an idle host.
+
+**Safe latency behaviour (verified, one addition).**
+- The V8 responder's 50 s local-model timeout is preserved: a timed-out call produces a bounded user-facing message
+  ("the local model did not respond in time"), is never silently retried (exactly one provider call), never raises into
+  the request, and never re-runs the request on V8. The next request works normally.
+- New: `status()["slow_requests"]` counts requests slower than `SLOW_REQUEST_MS = 60 000` (above the 50 s timeout plus
+  overhead = anomalous), and the dashboard panel shows "slow requests N" when non-zero.
+- No request is ever abandoned or killed mid-flight: an OS cycle may already have executed an approved action, so forcing
+  a deadline would risk the duplicate-execution failure modes the V14 contract forbids.
+- Recommended owner configuration (no code, $0): keep the model loaded (Ollama `OLLAMA_KEEP_ALIVE`, for example 30m), because
+  a cold start is about 23 s here and could exceed the 50 s timeout on a throttled host.
+
+**New tool.** `tools/os_latency_report.py` (read-only: no DB, identity or DOOM state) prints host speed (with a throttle
+flag) and cold/warm local-model latency through the same provider, Cost Guard check and timeout the responder uses.
+
+**Tests** (`test_v14_7_4_latency.py`, 19): slow-request counter and threshold relation to the model timeout, V13 status
+keys preserved; one model call per conversational request, bounded prompt, no model call for plan-executing requests,
+host-scaled pipeline budget guard, timeout handling (bounded answer, single call, recovery) and no re-run on V8; latency tool
+(percentiles, cold/warm separation, Cost Guard consulted first, failures counted, throttle flag, inertness, CLI prints
+JSON); panel shows slow requests only when present. Mutation checks: 4/4 caught.
+
+**Defects found by running the suites at the same time as this work (both fixed before freeze).**
+- `dashboard/static/index.html` had the V14.7.2 panel block and script tag duplicated three times in the working tree (a
+  replayed edit script); restored from the V14.7.3 commit and re-verified (one block, one script tag; the V14.7.2 wiring
+  test caught it).
+- The first V14.7.4 full run under a heavily throttled host failed the live local-model test
+  (`test_v12_1_live_local_model.py`, a real Ollama call) and two timing-sensitive tests; all pass on a normal host and the
+  guards are now host-scaled.
+
+**Regression.** Full serial regression 1965 passed / 16 failed / 8 skipped / 0 errors (identical to the baseline). V14 suites: V14.1 44, V14.2 38,
+V14.3.1 43, V14.3.2 39, V14.3.3 55, V14.4 49, V14.5 17, V14.7.1 33, V14.7.2 21, V14.7.3 25, V14.7.4 19, V14.6 15 passed.
