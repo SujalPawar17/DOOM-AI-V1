@@ -62,10 +62,55 @@ Each item below is labelled by what it actually is.
 
 - NVIDIA/Groq remain unrouted until the owner sets the attestation flags (`DOOM_ATTEST_NVIDIA_FREE_ACCESS=1`, `DOOM_ATTEST_GROQ_FREE_PLAN=1`).
 - V8 conversation stays local-only; remote conversation would be an owner decision.
-- No live browser/audio session was run (see section 9); UI/voice behaviour is covered by automated route-level and node-harness integration tests plus a live HTTP session test.
-- Browser-level audio playback was verified through the server/engine path; audible output depends on the host's local TTS backend.
+- No live browser/audio session was run (see section 8a); UI/voice behaviour is covered by automated route-level and node-harness integration tests plus a live HTTP session test.
+- Audible output is not verified by automation: the software path (UI -> `/api/voice/speak` -> V9 engine -> local backend) is covered, but actual speaker output depends on the host's local TTS backend and audio device and needs human confirmation. The browser does not receive an audio stream in this architecture.
 - Workspace Macros "code" and "lockdown" are intentionally disabled (shell/computer control OFF).
 
 ## 10. Post-freeze follow-up
 
 `V14.8-FREEZE` (`76129d5`) is unchanged. `504c719` is soak tooling only. Post-freeze verification found one real defect (`request_triage.py` imported `core.v14.approvals`, failing `test_v14_3_1_approvals::test_K2`), fixed in `V14.8.1-FIX`; full serial regression afterwards: 1967 passed / 14 failed / 8 skipped / 0 errors, NEW FAILURES (0).
+
+## Final Owner Voice Verification
+
+Status:
+    PENDING OWNER VERIFICATION
+
+Automated V9 voice path:
+    VERIFIED
+
+Live HTTP voice path:
+    VERIFIED
+
+Real browser interaction:
+    NOT AUTOMATED
+
+Actual speaker output:
+    NOT VERIFIED BY AUTOMATION
+
+Reason:
+    Actual speaker output requires human auditory confirmation.
+
+Owner procedure (unlock ASK yourself in the browser; never paste the unlock value anywhere):
+
+    cd C:\Users\dell\Desktop\DOOM
+    .\.venv\Scripts\python.exe dashboard\run_dashboard.py
+
+Owner checklist (to be filled in by the owner, not by automation):
+
+VOICE ON
+    Typed request ("What is the current time?"): [ ]
+    System Briefing: [ ]
+    (each: text appears, text stays in history, DOOM speaks exactly once, no voice-status error)
+
+VOICE MUTED
+    Typed request: [ ]
+    System Briefing: [ ]
+    (each: text appears and stays, NO speech, voice state stays muted)
+
+Actual audible output:
+    [ ] Confirmed by owner
+
+Mute behavior:
+    [ ] Confirmed by owner
+
+If a local TTS failure occurs, the voice-status area next to the speaker button must show a visible error; record its exact text here.
