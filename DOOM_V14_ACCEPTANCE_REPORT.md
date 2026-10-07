@@ -270,3 +270,61 @@ Live check: one real request with `DOOM_COGNITIVE_OS=1` (process-local) now prod
 **Regression.** Full serial regression 1965 passed / 16 failed / 8 skipped / 0 errors (identical to the
 baseline; the same 16 known failures). V14 suites: V14.1 44, V14.2 38, V14.3.1 43, V14.3.2 39, V14.3.3 55,
 V14.4 49, V14.5 17, V14.6 15 passed.
+
+---
+
+## V14.7.1 — Cognitive OS approval-path unification
+
+**Audit finding.** A plan the Cognitive OS stashes for approval (MEDIUM computer plans, the only approval-
+requiring plans in V8/V10/V11) had no production approving channel: `DoomOS.approve()` had no caller, and the
+V8 dashboard route `/api/proactive/v8/authorize` cannot claim it (different session identity, by design). The
+user saw "needs your approval" and could never approve. Two duplicate execution entry points existed for
+approved plans (`DoomOS.approve` and, for V8-dashboard-originated plans only, `/v8/authorize`).
+
+**Design.** The dashboard (authenticated owner session behind the V14.1 boundary: Origin + owner session +
+CSRF) is the single approving channel for OS-stashed plans. No new approval store and no new identity system:
+- `DoomOS.pending_plans(owner)` - display-safe listing (action / control / name / text / risk only; no plan
+  object, no hash).
+- `DoomOS.approve_for_owner(pending_id, approver_owner, computer_session_id)` - the approving owner comes only
+  from the authenticated session; the plan's route must belong to that owner; the REQUESTING local session must
+  still be the owner's live, enrolled session (canonical `local_identity.verify_origin`: current DPAPI
+  enrollment, not revoked, not expired); then ONE executor, `_run_approved_plan`, claims the single-use
+  authorization and runs the stashed plan (never re-planned) through Cost Guard -> executor claim ->
+  verification -> experience. A claim that fails without consuming the request (for example a mismatching
+  computer session) leaves it pending until it expires.
+- `DoomOS.reject_for_owner` - cancels and revokes the stash.
+- `DoomOS.approve` (same owner+session, in-process) now shares `_run_approved_plan`: one claim site, one
+  execution path.
+- `CognitiveOSRollout.os_if_ready()` - read-only accessor; the approving channel can never construct or start
+  the OS.
+- Routes: `GET /api/v14/os/approvals`, `POST /api/v14/os/approvals/{id}/approve` (optional body
+  `computer_session_id`, verified server-side) and `/reject`. Fixed error codes only; every decision is
+  audited (`OS_APPROVAL`) without ids or secrets. Disabled OS (`DOOM_COGNITIVE_OS` off) or a not-ready OS
+  returns 409 and nothing runs.
+
+**Scope decisions and limits.**
+- No new executable capability: only MEDIUM computer plans are approvable (existing V8 rule); HIGH/CRITICAL stay
+  unapprovable; browser, shell and unrestricted computer control stay OFF; the stored computer session bound at
+  stash time must still be live. Connector approvals are not approvable through this plan channel.
+- A stashed plan lives in the memory of the process that stashed it (V8 design). It is approvable when the OS
+  runs in the dashboard process (the dashboard's voice loop uses `submit_user_input`). A plan stashed by a
+  separate `doom.py` process cannot be approved from the dashboard (fails closed as PENDING_NOT_FOUND, tested
+  with a real second process). Cross-process plan approval would need durable plan storage and is an open item
+  for the readiness reassessment.
+- UI panel for these approvals is part of the observability milestone (V14.7.2); the API is complete and tested.
+
+**Tests** (`test_v14_7_1_os_approval_unification.py`, 33): happy path executes once; listing is owner-scoped and
+display-safe; other owner and empty owner denied without burning the request; replay; unknown references;
+expiry; revoked origin session; changed enrollment; mismatching, omitted and dead computer sessions; mutated
+stashed plan never runs; execution failure never retried; verification failure fails closed; Cost Guard still
+precedes execution; reject; the V8 identity cannot claim an OS plan and the V8 route cannot approve one;
+connector routes excluded; audit codes; HTTP: session required, Origin and CSRF enforced, approver owner only from
+the session, disabled / not-ready OS, route never builds the OS; real two-process check; static checks (only the
+dashboard calls the owner API, one claim site, owner never read from the body). Mutation checks: 7/7 caught
+(owner check removed, origin check bypassed, replay, re-plan, burned request, OS construction, reject without
+revoke). `test_v14_4_supervised_cognitive_os.py` D2_4 was retargeted from `approve()` to the shared
+`_run_approved_plan` (same assertions: approved plan + hash, no planner).
+
+**Regression.** Full serial regression 1965 passed / 16 failed / 8 skipped / 0 errors (identical to the
+baseline). V14 suites: V14.1 44, V14.2 38, V14.3.1 43, V14.3.2 39, V14.3.3 55, V14.4 49, V14.5 17, V14.6 15,
+V14.7.1 33 passed.

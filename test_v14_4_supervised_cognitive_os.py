@@ -114,10 +114,17 @@ class TestD2NoReplanAfterApproval(OSBase):
     def test_D2_4_source_has_no_replan_in_approve(self):
         src = (ROOT / "core" / "v12" / "doom_os.py").read_text(encoding="utf-8")
         tree = ast.parse(src)
-        approve = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "approve")
-        text = ast.get_source_segment(src, approve)
-        self.assertIn("approved_plan=claim.plan", text)
-        self.assertIn("authorized_plan_hash=claim.authorized_plan_hash", text)
+
+        def fn(name):
+            return ast.get_source_segment(src, next(n for n in ast.walk(tree)
+                                                    if isinstance(n, ast.FunctionDef) and n.name == name))
+        # V14.7.1: every approval entry funnels into ONE executor of the approved plan.
+        runner = fn("_run_approved_plan")
+        self.assertIn("approved_plan=claim.plan", runner)
+        self.assertIn("authorized_plan_hash=claim.authorized_plan_hash", runner)
+        self.assertNotIn("planning_integration", runner)
+        self.assertIn("self._run_approved_plan(", fn("approve"))
+        self.assertIn("self._run_approved_plan(", fn("approve_for_owner"))
 
 
 # --------------------------------------------------------------------------------------------

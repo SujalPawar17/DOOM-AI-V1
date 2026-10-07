@@ -801,6 +801,73 @@ async def v143_reject(request: Request, approval_id: str):
     return await _v143_decide(request, approval_id, "reject")
 
 
+# --- V14.7.1: approval of plans stashed by the supervised Cognitive OS ----------------------------
+# The dashboard is the single approving channel for those plans (same V14.1 boundary: Origin + owner
+# session + CSRF on mutations). The approving owner comes ONLY from the authenticated session; the body may
+# carry a computer-session reference, which the executor claim verifies server-side. The executed plan is
+# exactly the stashed one (never re-planned) and goes through Cost Guard -> claim -> verification -> experience.
+
+_OS_APPROVAL_HTTP = {"PENDING_NOT_FOUND": 404, "NOT_OWNER": 403}
+
+
+def _os_for_approvals():
+    from core.v13.cognitive_os_rollout import RolloutMode, get_rollout, rollout_mode
+    if rollout_mode() is RolloutMode.OFF:
+        return None, "COGNITIVE_OS_DISABLED"
+    doom_os = get_rollout().os_if_ready()
+    return (doom_os, "") if doom_os is not None else (None, "COGNITIVE_OS_NOT_READY")
+
+
+@app.get("/api/v14/os/approvals")
+async def v147_os_list(request: Request):
+    owner, _session, err = _v143_owner(request)
+    if err:
+        return err
+    doom_os, why = _os_for_approvals()
+    if doom_os is None:
+        return {"ok": True, "enabled": False, "reason": why, "approvals": []}
+    return {"ok": True, "enabled": True, "approvals": doom_os.pending_plans(owner)}
+
+
+async def _v147_os_decide(request: Request, pending_id: str, decision: str):
+    owner, _session, err = _v143_owner(request)
+    if err:
+        return err
+    doom_os, why = _os_for_approvals()
+    if doom_os is None:
+        return JSONResponse({"ok": False, "error": why}, status_code=409)
+    pid = str(pending_id or "")[:64]
+    if decision == "reject":
+        reply = doom_os.reject_for_owner(pid, owner)
+    else:
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        cs = body.get("computer_session_id") if isinstance(body, dict) else ""
+        cs = cs.strip()[:128] if isinstance(cs, str) else ""
+        reply = doom_os.approve_for_owner(pid, owner, computer_session_id=cs)
+    if reply.route == "rejected":
+        code = str(reply.details.get("code") or "REJECTED")[:48]
+        return JSONResponse({"ok": False, "error": "APPROVAL_NOT_USABLE", "code": code},
+                            status_code=_OS_APPROVAL_HTTP.get(code, 409))
+    if decision == "reject":
+        return {"ok": True, "status": "REJECTED", "executed": False}
+    success = bool(reply.details.get("success"))
+    return {"ok": success, "status": "EXECUTED" if success else "FAILED", "executed": success,
+            "response": reply.text}
+
+
+@app.post("/api/v14/os/approvals/{pending_id}/approve")
+async def v147_os_approve(request: Request, pending_id: str):
+    return await _v147_os_decide(request, pending_id, "approve")
+
+
+@app.post("/api/v14/os/approvals/{pending_id}/reject")
+async def v147_os_reject(request: Request, pending_id: str):
+    return await _v147_os_decide(request, pending_id, "reject")
+
+
 @app.get("/api/proactive/session")
 async def ask_session_get(request: Request):
     from dashboard.ask_session import require_ask_session

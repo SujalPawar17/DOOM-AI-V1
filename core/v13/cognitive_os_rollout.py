@@ -102,6 +102,12 @@ class CognitiveOSRollout:
                 self._atexit_registered = True
             return self._os, ""
 
+    def os_if_ready(self) -> Any:
+        """The running Cognitive OS, or None. Never constructs or initializes anything (V14.7.1: the
+        dashboard approving channel must not be able to start the OS)."""
+        with self._lock:
+            return self._os if self._state is OSState.READY else None
+
     def shutdown(self) -> None:
         with self._lock:
             doom_os, self._os = self._os, None

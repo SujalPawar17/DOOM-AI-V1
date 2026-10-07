@@ -64,7 +64,7 @@ Do not amend, rewrite or move any frozen commit or tag.
 
 ## 3. Current status
 
-**The V14 roadmap is COMPLETE and frozen.** State at the time of writing (verify with Git):
+**The V14 roadmap is COMPLETE and frozen; an owner-authorized Cognitive OS readiness program (section 4b) follows it.** State at the time of writing (verify with Git):
 
 - Branch `DOOM-V14-2`; the final production freeze is `268cee8` ("DOOM V14 final production freeze",
   local tag `DOOM-V14-FINAL`); a docs-only commit `212c91c` (records the tags in this file and `AGENTS.md`)
@@ -112,6 +112,33 @@ Do not amend, rewrite or move any frozen commit or tag.
    models, browser/computer/shell restrictions, cost, test results, known historical failures,
    performance, final commit, branch/tag state, limitations, recommended next direction).
 5. Do NOT start a speculative V15.
+
+## 4b. Post-V14 Cognitive OS production-readiness program (owner-authorized)
+
+The owner authorized autonomous, non-destructive work toward a production-default decision for the Cognitive OS
+(see `DOOM_COGNITIVE_OS_TRIAL.md` and the owner decision report in the conversation history of 2026-10). Workflow
+per milestone: AUDIT -> DESIGN -> IMPLEMENT -> FOCUSED TESTS -> SECURITY -> MUTATION -> CROSS-PROCESS -> FULL
+REGRESSION -> PERFORMANCE/SOAK -> FIX -> RETEST -> ACCEPT -> DOCUMENT -> COMMIT/FREEZE (normal commit + new local tag
+`V14.7.<n>-FREEZE`, message `V14.7.<n> <name> freeze`) -> continue. Do not push. Document each milestone as a section
+in `DOOM_V14_ACCEPTANCE_REPORT.md`.
+
+| # | Milestone | Status |
+|---|---|---|
+| 1 | V14.7.1 approval-path unification (dashboard = single approving channel for OS-stashed plans) | see git log / tags |
+| 2 | V14.7.2 Cognitive OS observability (rollout state, fallback counts, audit, pending approvals panel) | pending |
+| 3 | V14.7.3 feature-parity audit and golden-prompt tests against the V8 core | pending |
+| 4 | V14.7.4 latency characterization and safe latency/timeout behaviour | pending |
+| 5 | V14.7.5 supervised soak / evidence framework | pending |
+| 6 | V14.7.6 triage of the 16 historical V8 failures and known flakes | pending |
+| 7 | V14.7.7 readiness reassessment (the production-default decision itself is an OWNER decision) | pending |
+| 8 | computer-action policy change | only if an explicit owner decision is required |
+
+Current status of each row is authoritative in `git log --oneline` and the tags `V14.7.<n>-FREEZE`; this table
+lists intent. Owner-decision boundary for this program: enabling the Cognitive OS as the production default;
+capabilities beyond the approved scope (browser, computer, shell); frozen security contract changes; paid/cloud
+services; new secrets; destructive cleanup; modifying user work; pushing; a new product direction. Keep the
+Cognitive OS opt-in until that decision. The same Hard constraints (section 5), Git protection rules (section 9)
+and STOP conditions (section 12) apply.
 
 ## 5. Hard constraints (never relax)
 
@@ -340,7 +367,9 @@ Run `git log --oneline -8`, `git tag` and `git status`. The newest commit messag
 - If a phase in section 4 is not yet frozen: that phase is current. Uncommitted new files of that phase
   (a `core/v14/*.py` module or a `test_v14_<phase>*.py`) mean it is in progress: inspect them, finish, test,
   run the full regression, freeze with the exact message from section 4.
-- If the roadmap is complete (the state described in section 3): there is NO next phase. Do not invent a V15
+- If the V14 roadmap is complete (section 3) AND the owner-authorized program in section 4b has pending
+  milestones: continue with the first pending milestone of section 4b (check the `V14.7.<n>-FREEZE` tags).
+- If the V14 roadmap is complete and section 4b has no pending milestone (or is absent): there is NO next phase. Do not invent a V15
   or any speculative work. Verify the repository against section 3 (HEAD, tags, regression baseline), report
   the exact state, and wait for an owner-scoped request. Optional follow-ups the owner may authorize
   (all need an explicit request): publish (push / push tags), a supervised trial of `DOOM_COGNITIVE_OS=1`,

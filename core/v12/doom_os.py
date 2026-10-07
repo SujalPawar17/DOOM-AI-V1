@@ -27,7 +27,7 @@ import os
 import threading
 from collections import OrderedDict
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from core.v12.cognitive_orchestrator import V12CognitiveOrchestrator
 from core.v12.computer_interaction import ComputerInteractionController, UIBackend
@@ -114,7 +114,9 @@ class DoomOS:
                  orchestrator: Optional[V12CognitiveOrchestrator] = None,
                  registry: Optional[ConnectorRegistry] = None,
                  ui_backend: Optional[UIBackend] = None,
-                 speak: Optional[Callable[..., Any]] = None):
+                 speak: Optional[Callable[..., Any]] = None,
+                 origin_enrollment_loader: Optional[Callable[[], Dict[str, Any]]] = None):
+        self._origin_enrollment_loader = origin_enrollment_loader   # None = the canonical DPAPI loader
         self.owner_id = owner_id or default_owner_id()
         self.session_id = session_id or default_session_id()
         self.orchestrator = orchestrator or V12CognitiveOrchestrator()
@@ -180,12 +182,18 @@ class DoomOS:
             result = self.gateway.invoke(request, identity, authorized)
             return self._out(DoomReply(describe_connector_result(result), "approval",
                                        {"status": result.status.value}), lang)
+        return self._run_approved_plan(pending_id, route, computer_session_id, lang)
+
+    def _run_approved_plan(self, pending_id: str, route: Dict[str, Any], computer_session_id: str,
+                           lang: Optional[str]) -> DoomReply:
+        """Claim (single use) and execute the plan an approval refers to. The one place a stashed
+        plan is executed: Cost Guard -> executor claim -> verification -> experience, via the V11 cycle."""
         from orchestration.authorization import claim_authorization
         from orchestration.executor import ExecutionIdentity
         claim, code = claim_authorization(pending_id, ExecutionIdentity(
             owner_id=route["owner"], session_id=route["session"], computer_session_id=computer_session_id))
         if claim is None:
-            return self._out(DoomReply(f"That approval can't be used ({code}).", "rejected"), lang)
+            return self._out(DoomReply(f"That approval can't be used ({code}).", "rejected", {"code": str(code)}), lang)
         # V14.4 (D2): execute the plan that was approved (claim.plan, held server-side), never a
         # re-plan of the original text. The executor still redeems the claim registered by the claim.
         cycle = self.orchestrator.process_cognitive_cycle(
@@ -195,6 +203,94 @@ class DoomOS:
             approved_plan=claim.plan)
         return self._out(DoomReply(cycle.get("response_text") or "", "approval",
                                    {"success": bool(cycle.get("success"))}), lang)
+
+    # -- V14.7.1: the dashboard is the single production approving channel for stashed plans -------
+
+    def _origin_live(self, owner_id: str, session_id: str) -> Tuple[bool, str]:
+        """Is the local session that requested the plan still the owner's live, enrolled session?
+        Reuses the canonical V14.2 verification (current DPAPI enrollment + live session)."""
+        from core.v14 import local_identity as li
+        info = li.local_session_info(session_id)
+        if info is None:
+            return False, "ORIGIN_SESSION_UNKNOWN"
+        return li.verify_origin(owner_id, info.channel, session_id, info.enrollment_id,
+                                enrollment_loader=self._origin_enrollment_loader)
+
+    def pending_plans(self, owner_id: str) -> List[Dict[str, Any]]:
+        """Display-safe view of this owner's live stashed plans (no plan objects, no hashes)."""
+        from orchestration.authorization import pending_display
+        from orchestration.executor import ExecutionIdentity
+        with self._lock:
+            routes = [(pid, dict(r)) for pid, r in self._pending.items()
+                      if r.get("kind") == "plan" and r.get("owner") == owner_id]
+        views: List[Dict[str, Any]] = []
+        for pid, route in routes:
+            display, _code = pending_display(pid, ExecutionIdentity(
+                owner_id=route["owner"], session_id=route["session"], computer_session_id=""))
+            if display is None:                      # expired / consumed / revoked: drop the stale route
+                with self._lock:
+                    self._pending.pop(pid, None)
+                continue
+            views.append({"pending_id": pid, "display": display})
+        return views
+
+    def _take_owned_plan_route(self, pending_id: str, approver_owner: str) -> Tuple[Optional[Dict[str, Any]], str]:
+        """Atomically remove and return the plan route if it exists and belongs to the approving owner."""
+        from core.v14 import security_audit
+        with self._lock:
+            route = self._pending.get(str(pending_id or ""))
+            if route is None or route.get("kind") != "plan":
+                return None, "PENDING_NOT_FOUND"
+            if not approver_owner or route["owner"] != approver_owner:
+                security_audit.record("OS_APPROVAL", "DENY", "NOT_OWNER")
+                return None, "NOT_OWNER"
+            del self._pending[str(pending_id)]
+        return route, "OK"
+
+    def approve_for_owner(self, pending_id: str, approver_owner: str, *, computer_session_id: str = "",
+                          lang: Optional[str] = None) -> DoomReply:
+        """Approve a stashed plan on behalf of the authenticated dashboard owner session.
+
+        The approver owner is the session-authenticated owner (never request data); the requesting local
+        session must still be live and enrolled (V14.2). The plan executed is exactly the one stashed."""
+        from core.v14 import security_audit
+        route, code = self._take_owned_plan_route(pending_id, approver_owner)
+        if route is None:
+            return DoomReply("That approval isn't available.", "rejected", {"code": code})
+        live, reason = self._origin_live(route["owner"], route["session"])
+        if not live:
+            from orchestration.authorization import revoke_pending
+            from orchestration.executor import ExecutionIdentity
+            revoke_pending(pending_id, ExecutionIdentity(owner_id=route["owner"], session_id=route["session"],
+                                                         computer_session_id=""))
+            security_audit.record("OS_APPROVAL", "DENY", reason)
+            return DoomReply("That approval's originating session is no longer valid.", "rejected",
+                             {"code": reason})
+        reply = self._run_approved_plan(pending_id, route, computer_session_id, lang)
+        if reply.route == "rejected":
+            # A claim that failed without consuming the request (for example a wrong computer session)
+            # leaves it pending: keep it approvable until it expires, rather than orphaning it.
+            from orchestration.authorization import pending_display
+            from orchestration.executor import ExecutionIdentity
+            still, _ = pending_display(pending_id, ExecutionIdentity(
+                owner_id=route["owner"], session_id=route["session"], computer_session_id=""))
+            if still is not None:
+                self._remember(pending_id, route)
+        security_audit.record("OS_APPROVAL", "ALLOW" if reply.route == "approval" else "DENY",
+                              "EXECUTED" if reply.route == "approval" else str(reply.details.get("code", "REJECTED")))
+        return reply
+
+    def reject_for_owner(self, pending_id: str, approver_owner: str) -> DoomReply:
+        from core.v14 import security_audit
+        from orchestration.authorization import revoke_pending
+        from orchestration.executor import ExecutionIdentity
+        route, code = self._take_owned_plan_route(pending_id, approver_owner)
+        if route is None:
+            return DoomReply("That approval isn't available.", "rejected", {"code": code})
+        revoke_pending(pending_id, ExecutionIdentity(owner_id=route["owner"], session_id=route["session"],
+                                                     computer_session_id=""))
+        security_audit.record("OS_APPROVAL", "DENY", "REJECTED_BY_OWNER")
+        return DoomReply("Request cancelled.", "approval", {"cancelled": True})
 
     def _remember(self, pending_id: str, route: Dict[str, Any]) -> None:
         with self._lock:
