@@ -88,3 +88,20 @@ is an owner decision; if taken, it is a configuration change only and the V8 cor
   `..._VERIFICATION_ENABLED`. With the OS on, a MEDIUM computer plan is stashed for explicit approval and never
   executes without it, and a computer session is required; the filesystem flag is not set, so workspace file
   execution stays disabled until you set it for the optional trial.
+
+## 6. Soak / evidence framework (V14.7.5)
+
+Evidence needed for the production-default decision (200+ requests, 0 cognitive errors, under 1% fallbacks, 0 unexpected
+denials, 0 policy or truthfulness violations, memory flat) is gathered by `tools/os_soak.py` and by opt-in snapshots:
+
+- **Offline self-test (no database writes):** `python tools/os_soak.py synthetic --requests 300 --out records.jsonl`
+  (stub model, spied adapters, throw-away owner). A clean run prints `OVERALL: PASS`.
+- **Daily-use evidence (recommended for the 1-2 week soak):** in the shell that starts DOOM set
+  `DOOM_OS_EVIDENCE_FILE` to a file in an EXISTING folder (for example `C:\Users\<you>\doom_evidence\os.jsonl`) together with
+  `DOOM_COGNITIVE_OS=1` (process-local, not in `.env`). The rollout then appends a snapshot of counts, latencies and fixed issue codes
+  every 25 requests and at shutdown (no prompts, no responses, no ids).
+- **Owner-run live probes (writes ordinary records to your database):** `python tools/os_soak.py live --requests 50 --confirm-writes
+  --out live_records.jsonl` runs the fixed prompt set, including the truthfulness probes (requests the OS must refuse),
+  through the real path with the real model.
+- **Verdict:** `python tools/os_soak.py report --snapshots os.jsonl --records live_records.jsonl`. PASS means the thresholds are
+  met; the default decision remains the owner's.

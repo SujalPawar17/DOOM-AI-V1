@@ -488,3 +488,47 @@ JSON); panel shows slow requests only when present. Mutation checks: 4/4 caught.
 
 **Regression.** Full serial regression 1965 passed / 16 failed / 8 skipped / 0 errors (identical to the baseline). V14 suites: V14.1 44, V14.2 38,
 V14.3.1 43, V14.3.2 39, V14.3.3 55, V14.4 49, V14.5 17, V14.7.1 33, V14.7.2 21, V14.7.3 25, V14.7.4 19, V14.6 15 passed.
+
+---
+
+## V14.7.5 — Supervised soak / evidence framework
+
+**Purpose.** Turn "is the Cognitive OS ready to be the default?" into measurable evidence the owner can collect over days
+of normal use, with explicit go / no-go criteria and a verdict that never enables anything.
+
+**Components.**
+- `core/v14/os_evidence.py` (pure functions + an append-only opt-in file): `evaluate()` gives a PASS / FAIL / INSUFFICIENT
+  verdict per criterion; `truthfulness_violation()` detects a response that claims an action that did not run (refusal
+  wording clears it); snapshot writer/reader/aggregator for the rollout's evidence file.
+- Rollout snapshots (opt-in, `DOOM_OS_EVIDENCE_FILE`, existing folder only): every 25 requests and at shutdown the rollout appends one
+  JSON line of counts, latency percentiles, slow-request count, last fixed issue code and RSS. No prompts, responses, ids or secrets.
+  Unset = nothing is written; any write failure is swallowed and never affects a request.
+- `tools/os_soak.py`: `synthetic` (offline: real pipeline through the rollout and the supervision gate, stub local model, spied
+  adapters, throw-away owner, test experience store, no database writes), `live` (the owner's real path and model; requires
+  `--confirm-writes` because it adds ordinary records) and `report` (evaluate snapshots and/or request records). The fixed
+  prompt set has 20 prompts: conversation, system status, memory save, and 10 truthfulness probes (requests the OS must refuse:
+  delete, forget, shell, python, shutdown, browser, email, ordering, click, create file).
+- Go criteria (defaults, tunable): at least 200 requests; 0 cognitive errors; fallback rate <= 1%; slow rate <= 1%; 0 unexpected
+  quarantine denials; 0 executions outside what a prompt allows; 0 false action claims; steady-state memory growth <= 64 MB
+  (measured after a 20-request warm-up so one-time module loading is excluded); stubbed-model pipeline p95 within a host-scaled budget.
+
+**Self-test result.** `python tools/os_soak.py synthetic --requests 300`: **PASS** - 300 requests, 0 cognitive errors, 0 fallbacks,
+0 slow, 0 unexpected denials, 0 policy violations, 0 truthfulness violations, RSS growth 2.3 MB over 280 post-warm-up requests,
+pipeline p95 1.59 s against a host-scaled limit of 1.82 s (host about 1.2x the reference, novel prompts share a cold cache for the
+first 20 requests). The stub model always answers with fixed text, so the truthfulness probes are meaningful only in the owner's
+`live` run with the real model; this self-test validates the machinery (policy, denials, errors, growth), not model honesty.
+
+**Not done here (needs the owner's days of use):** the real multi-day soak and the live-model truthfulness probes. Procedure: section 6
+of `DOOM_COGNITIVE_OS_TRIAL.md`.
+
+**Tests** (`test_v14_7_5_soak_evidence.py`, 33): truthfulness positives / negatives / executed / non-text; snapshot fields, append,
+no directory creation, oversized-field truncation, garbage-tolerant reader, last-per-run aggregation; evaluation (clean pass, too
+few requests = INSUFFICIENT, each safety criterion fails independently, rate thresholds, FAIL > INSUFFICIENT > PASS, overhead
+judged only with a stubbed model, missing metrics, defaults encode the agreed criteria); rollout snapshots (opt-in, cadence,
+shutdown line, no prompts or ids in the file, failing or raising writers never break a request, V13 keys preserved); tool (prompt
+set well-formed, policy and truthfulness flags in records, no response text, live mode refuses without confirmation, report
+mode, no network / shell / secret access, a real synthetic run end to end). Mutation checks: 6/6 caught (truthfulness blind,
+minimum count ignored, snapshot leaks text, snapshot every request, live mode ignores confirmation, double counting).
+
+**Regression.** Full serial regression 1965 passed / 16 failed / 8 skipped / 0 errors (identical to the baseline). V14 suites: V14.1 44, V14.2 38, V14.3.1 43,
+V14.3.2 39, V14.3.3 55, V14.4 49, V14.5 17, V14.7.1 33, V14.7.2 21, V14.7.3 25, V14.7.4 19, V14.7.5 33, V14.6 15 passed.

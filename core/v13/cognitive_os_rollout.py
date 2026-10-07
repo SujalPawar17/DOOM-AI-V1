@@ -63,6 +63,19 @@ def rollout_mode() -> RolloutMode:
     return RolloutMode.ON if raw in ("1", "true", "yes", "on") else RolloutMode.OFF
 
 
+def _evidence() -> Any:
+    from core.v14 import os_evidence
+    return os_evidence
+
+
+def _rss_mb() -> Optional[float]:
+    try:
+        import psutil
+        return round(psutil.Process().memory_info().rss / 1048576, 1)
+    except Exception:
+        return None
+
+
 def _summarize(window: "Deque[float]") -> Dict[str, Any]:
     values = sorted(window)
     n = len(values)
@@ -92,6 +105,8 @@ class CognitiveOSRollout:
         self._latency: Dict[str, Deque[float]] = {k: deque(maxlen=LATENCY_WINDOW) for k in self.stats}
         self._last_issue = ""
         self._slow_requests = 0
+        self._requests_seen = 0
+        self._evidence_run = "%08x" % (id(self) & 0xFFFFFFFF) + "%08x" % (int(time.time()) & 0xFFFFFFFF)
 
     # -- lifecycle ---------------------------------------------------------------------
 
@@ -126,6 +141,8 @@ class CognitiveOSRollout:
             return self._os if self._state is OSState.READY else None
 
     def shutdown(self) -> None:
+        if self._requests_seen:
+            self._write_snapshot()
         with self._lock:
             doom_os, self._os = self._os, None
             if self._state is not OSState.DISABLED:
@@ -173,7 +190,21 @@ class CognitiveOSRollout:
                 self._last_issue = str(response.detail or "")[:48]
             if elapsed_ms > SLOW_REQUEST_MS:
                 self._slow_requests += 1
+            self._requests_seen += 1
+            snapshot_due = self._requests_seen % _evidence().SNAPSHOT_EVERY == 0
+        if snapshot_due:
+            self._write_snapshot()
         return response
+
+    def _write_snapshot(self) -> None:
+        """V14.7.5: opt-in evidence (DOOM_OS_EVIDENCE_FILE): numbers and fixed codes only; never raises."""
+        try:
+            evidence = _evidence()
+            path = os.environ.get(evidence.EVIDENCE_ENV, "").strip()
+            if path:
+                evidence.append_snapshot(path, self.status(), self._evidence_run, rss_mb=_rss_mb())
+        except Exception:
+            pass
 
     def _route_inner(self, text: str, lang: Optional[str], source: str,
                      v8_handler: Callable[[str, Optional[str], str], str], identity: Any = None) -> RoutedResponse:

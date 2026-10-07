@@ -128,7 +128,7 @@ in `DOOM_V14_ACCEPTANCE_REPORT.md`.
 | 2 | V14.7.2 Cognitive OS observability (rollout state, fallback counts, latency, audit, pending approvals panel) | DONE (tag `V14.7.2-FREEZE`) |
 | 3 | V14.7.3 feature-parity audit and golden-prompt tests against the V8 core (+ capability bridge for system status / memory save) | DONE (tag `V14.7.3-FREEZE`) |
 | 4 | V14.7.4 latency characterization and safe latency/timeout behaviour | DONE (tag `V14.7.4-FREEZE`) |
-| 5 | V14.7.5 supervised soak / evidence framework | pending |
+| 5 | V14.7.5 supervised soak / evidence framework (the owner's multi-day run is still to be done) | DONE (tag `V14.7.5-FREEZE`) |
 | 6 | V14.7.6 triage of the 16 historical V8 failures and known flakes | pending |
 | 7 | V14.7.7 readiness reassessment (the production-default decision itself is an OWNER decision) | pending |
 | 8 | computer-action policy change | only if an explicit owner decision is required |
