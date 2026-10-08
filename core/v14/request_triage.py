@@ -40,6 +40,10 @@ class TriageKind(str, Enum):
     UNSUPPORTED = "UNSUPPORTED"
     UNSUPPORTED_SYSTEM_QUERY = "UNSUPPORTED_SYSTEM_QUERY"
     CONVERSATION = "CONVERSATION"
+    WORK_SET = "WORK_SET"
+    WORK_QUERY_CURRENT = "WORK_QUERY_CURRENT"
+    WORK_QUERY_RECENT = "WORK_QUERY_RECENT"
+    WORK_QUERY_STATUS = "WORK_QUERY_STATUS"
 
 
 @dataclass(frozen=True)
@@ -70,6 +74,23 @@ _QUESTION_START = re.compile(
     r"(?i)^\W*(what|why|how|who|when|where|which|explain|describe|tell me|define|difference|compare|summar|"
     r"can you explain|could you explain|help me understand)\b")
 
+# V14.9 Work Context: explicit owner statements and queries, checked before the generic question/
+# action classifiers below so they are answered deterministically (store update or store read) and
+# never handed to the model, which could only fabricate a current-work claim it has no way to verify.
+_WORK_SET = re.compile(
+    r"(?i)^\W*i(?:'m| am)\s+(?P<verb>working|researching|debugging|documenting|planning|writing|reviewing|"
+    r"investigating)\s+(?:on\s+)?(?P<desc>.+?)\W*$")
+_WORK_QUERY_CURRENT = re.compile(r"(?i)^\W*what\s+am\s+i\s+(?:currently\s+)?working\s+on\W*$")
+_WORK_QUERY_RECENT = re.compile(
+    r"(?i)^\W*what\s+(?:did\s+i\s+work\s+on|have\s+i\s+(?:recently\s+)?been\s+working\s+on)(?:\s+recently)?\W*$")
+_WORK_QUERY_STATUS = re.compile(r"(?i)^\W*what(?:'s| is)\s+the\s+status\s+of\s+(?P<subject>.+?)\W*$")
+
+_WORK_VERB_TO_ACTIVITY = {
+    "working": "DEVELOPMENT", "debugging": "DEBUGGING", "researching": "RESEARCH",
+    "investigating": "RESEARCH", "documenting": "DOCUMENTATION", "writing": "DOCUMENTATION",
+    "planning": "PLANNING", "reviewing": "OTHER",
+}
+
 
 def classify(text: str) -> TriageKind:
     clean = str(text or "").strip()
@@ -79,6 +100,14 @@ def classify(text: str) -> TriageKind:
         return TriageKind.BRIEFING
     if _STANDUP.match(clean):
         return TriageKind.STANDUP
+    if _WORK_QUERY_CURRENT.match(clean):
+        return TriageKind.WORK_QUERY_CURRENT
+    if _WORK_QUERY_RECENT.match(clean):
+        return TriageKind.WORK_QUERY_RECENT
+    if _WORK_QUERY_STATUS.match(clean):
+        return TriageKind.WORK_QUERY_STATUS
+    if _WORK_SET.match(clean):
+        return TriageKind.WORK_SET
     if _QUESTION_START.match(clean):
         return TriageKind.CONVERSATION            # questions and explanations are answered, even when they mention a verb
     if _FILE_VERB.search(clean) and _FILE_NOUN.search(clean):
@@ -95,7 +124,70 @@ def _clock_text(now: Optional[_dt.datetime] = None) -> str:
     return "It's " + moment.strftime("%I:%M %p").lstrip("0") + "."
 
 
-DETERMINISTIC_KINDS = frozenset({TriageKind.TIME, TriageKind.BRIEFING, TriageKind.STANDUP})
+DETERMINISTIC_KINDS = frozenset({
+    TriageKind.TIME, TriageKind.BRIEFING, TriageKind.STANDUP,
+    TriageKind.WORK_SET, TriageKind.WORK_QUERY_CURRENT, TriageKind.WORK_QUERY_RECENT, TriageKind.WORK_QUERY_STATUS,
+})
+
+
+def _work_set_text(clean: str) -> str:
+    m = _WORK_SET.match(clean)
+    if not m:
+        return "I didn't catch what you're working on. Try \"I'm working on <something>\"."
+    verb = m.group("verb").lower()
+    desc = m.group("desc").strip().rstrip(".")
+    if not desc:
+        return "I didn't catch what you're working on. Try \"I'm working on <something>\"."
+    from core.v14.work_context import ActivityType, get_work_context_store
+    activity_name = _WORK_VERB_TO_ACTIVITY.get(verb, "OTHER")
+    get_work_context_store().set_user_task(ActivityType(activity_name), desc)
+    return f"Noted - you're working on {desc}."
+
+
+def _field_phrase(label: str, field) -> Optional[str]:
+    return f"{label}: {field.value}" if field.value else None
+
+
+def _work_query_current_text() -> str:
+    from core.v14.work_context import get_work_context_store, refresh_from_ide
+    refresh_from_ide()
+    ctx = get_work_context_store().snapshot()
+    parts = [p for p in (
+        _field_phrase("Task", ctx.current_task),
+        _field_phrase("Workspace", ctx.workspace),
+        _field_phrase("IDE", ctx.ide),
+        _field_phrase("Branch", ctx.branch),
+        _field_phrase("File", ctx.current_file),
+    ) if p]
+    if not parts:
+        return "I don't have any current-work context right now."
+    return "Current work - " + "; ".join(parts) + "."
+
+
+def _work_query_recent_text() -> str:
+    from core.v14.work_context import get_work_context_store
+    recent = get_work_context_store().snapshot().recent
+    if not recent:
+        return "I don't have any recent activity recorded."
+    lines = [f"- {item.text}" for item in recent[:5]]
+    return "Recent activity:\n" + "\n".join(lines)
+
+
+def _work_query_status_text(clean: str) -> str:
+    m = _WORK_QUERY_STATUS.match(clean)
+    subject = m.group("subject").strip().rstrip("?.") if m else ""
+    from core.v14.work_context import get_work_context_store, refresh_from_ide
+    refresh_from_ide()
+    ctx = get_work_context_store().snapshot()
+    known = [p for p in (
+        _field_phrase("current task", ctx.current_task), _field_phrase("branch", ctx.branch),
+        _field_phrase("workspace", ctx.workspace),
+    ) if p]
+    prefix = f"I don't have a reliable progress status for \"{subject}\"." if subject else \
+        "I don't have a reliable progress status for that."
+    if known:
+        return prefix + " What I do know: " + "; ".join(known) + ". Progress unavailable."
+    return prefix + " Progress unavailable."
 
 
 def deterministic_answer(text: str, *, now: Optional[_dt.datetime] = None,
@@ -143,6 +235,14 @@ def triage(text: str, *, diagnostic: str = "UNKNOWN_INTENT", now: Optional[_dt.d
                       speak=bool(body))
     if kind is TriageKind.FILE_OPERATION:
         return Triage(kind, _file_text(), diagnostic)
+    if kind is TriageKind.WORK_SET:
+        return Triage(kind, _work_set_text(text.strip()), diagnostic)
+    if kind is TriageKind.WORK_QUERY_CURRENT:
+        return Triage(kind, _work_query_current_text(), diagnostic)
+    if kind is TriageKind.WORK_QUERY_RECENT:
+        return Triage(kind, _work_query_recent_text(), diagnostic)
+    if kind is TriageKind.WORK_QUERY_STATUS:
+        return Triage(kind, _work_query_status_text(text.strip()), diagnostic)
     if kind is TriageKind.UNSUPPORTED_SYSTEM_QUERY:
         return Triage(kind, "I can report CPU, memory and disk status and overall system health, but not that. "
                       + CAPABILITIES_HINT, diagnostic)

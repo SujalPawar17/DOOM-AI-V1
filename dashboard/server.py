@@ -384,6 +384,16 @@ async def get_semantic_facts():
                 })
     return {"facts": facts, "source": "memory", "count": len(facts)}
 
+@app.get("/api/work_context")
+async def get_work_context():
+    """V14.9: the canonical current-work snapshot (read-only; never a fake project dashboard).
+    Pulls fresh IDE/git evidence on demand, then returns whatever is actually known -- unset fields
+    stay null rather than being guessed. Session-gated by the standard boundary; carries no secrets
+    (workspace/file names only, no file contents, no credentials)."""
+    from core.v14.work_context import get_work_context_store, refresh_from_ide
+    refresh_from_ide()
+    return {"ok": True, "work_context": get_work_context_store().snapshot().as_dict()}
+
 @app.get("/api/logs")
 async def get_command_logs(limit: int = 20):
     """Fetches command audit logs with latency benchmarks from Memory 2.0."""
