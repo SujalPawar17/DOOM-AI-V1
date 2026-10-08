@@ -315,10 +315,20 @@ def execute_respond(step: PlanStep, plan: GoalPlan) -> Tuple[str, str]:
             block, _status = load_respond_context(plan, effective_text)
         except Exception:
             block = ""
+    # V14.9.1: verified current-work context (core/v14/work_context.py), independent of the
+    # situation/safe_context relevance gates above -- this is purely additive and never changes
+    # whether situation/safe_context themselves fire. "" (nothing known) adds nothing.
+    extras = []
+    try:
+        from core.v14.work_context import render_prompt_block
+        wc_block = render_prompt_block()
+        if wc_block:
+            extras.append(wc_block)
+    except Exception:
+        pass
     # Inject bounded conversation thread as an explicit untrusted block.
     # Avoid duplicating the same material when situation/safe_context already
     # embedded "Recent conversation" for this turn.
-    extras = []
     if thread_block and "<conversation_context>" not in (block or ""):
         if "Recent conversation:" not in (block or ""):
             extras.append(thread_block)

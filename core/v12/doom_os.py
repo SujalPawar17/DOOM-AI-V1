@@ -136,6 +136,24 @@ class DoomOS:
 
     # -- input --------------------------------------------------------------------------
 
+    @staticmethod
+    def _caller_context(source: str) -> Dict[str, Any]:
+        """V14.9.1: the caller-context dict passed into process_cognitive_cycle. "work_context" is a
+        single scalar string (see core/v14/work_context.py:compact_line) added here only when
+        something is actually known; it then goes through V10 Context Fusion's existing, unmodified
+        caller-context handling (core/v10/context_fusion.py) -- lowest precedence relative to DOOM's
+        own fetched sources, scalar-only, protected-key-filtered, bounded. No new validation is added;
+        none is needed."""
+        context: Dict[str, Any] = {"input_source": source}
+        try:
+            from core.v14.work_context import compact_line
+            line = compact_line()
+            if line:
+                context["work_context"] = line
+        except Exception:
+            pass
+        return context
+
     def handle_text(self, text: str, lang: Optional[str] = None, *, source: str = "text",
                     owner_id: Optional[str] = None, session_id: Optional[str] = None) -> DoomReply:
         owner, session = owner_id or self.owner_id, session_id or self.session_id
@@ -150,7 +168,7 @@ class DoomOS:
             return self._out(DoomReply(describe_connector_result(result), "connector",
                                        {"status": result.status.value, "pending_id": result.pending_id}), lang)
         cycle = self.orchestrator.process_cognitive_cycle(user_input=text, owner_id=owner, session_id=session,
-                                                          lang=lang, context={"input_source": source})
+                                                          lang=lang, context=self._caller_context(source))
         pending_id = ((cycle.get("stages") or {}).get("authorization") or {}).get("pending_id")
         if pending_id:
             self._remember(pending_id, {"kind": "plan", "text": text, "owner": owner, "session": session})
