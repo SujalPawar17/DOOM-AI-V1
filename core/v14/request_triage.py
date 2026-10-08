@@ -95,6 +95,18 @@ def _clock_text(now: Optional[_dt.datetime] = None) -> str:
     return "It's " + moment.strftime("%I:%M %p").lstrip("0") + "."
 
 
+DETERMINISTIC_KINDS = frozenset({TriageKind.TIME, TriageKind.BRIEFING, TriageKind.STANDUP})
+
+
+def deterministic_answer(text: str, *, now: Optional[_dt.datetime] = None,
+                         report: Optional[Callable[[str], str]] = None) -> Optional[Triage]:
+    """Answer requests that have a safe, read-only deterministic handler (clock, Daily Briefing, Standup) BEFORE any
+    classifier or language model is involved. Returns None for everything else (it then follows the normal pipeline)."""
+    if classify(text) not in DETERMINISTIC_KINDS:
+        return None
+    return triage(text, diagnostic="DETERMINISTIC", now=now, report=report)
+
+
 def _file_text() -> str:
     # Read the flag directly: the canonical approval store must stay imported only by its sanctioned entry points.
     enabled = os.getenv("DOOM_V14_APPROVALS_ENABLED", "").strip() == "1"

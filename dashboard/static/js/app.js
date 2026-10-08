@@ -710,6 +710,8 @@ document.addEventListener("DOMContentLoaded", () => {
         }
     }
 
+    let lastAudioStatus = "";
+
     function pollSpeechUntilSilent() {
         const startedAt = Date.now();
         let started = false;
@@ -719,9 +721,13 @@ document.addEventListener("DOMContentLoaded", () => {
                 const res = await fetch("/api/voice/state");
                 const data = await res.json();
                 speaking = !!data.speaking;
+                lastAudioStatus = String(data.audio_status || "");
                 if (data.muted) { finishSpeech(); return; }
             } catch (e) { finishSpeech(); return; }
             if (speaking) started = true;
+            if (started && !speaking && lastAudioStatus === "FAILED") {
+                setVoiceNote("Voice error: the local speech engine failed to speak. Text is shown instead.", "warn");
+            }
             const waited = Date.now() - startedAt;
             if ((started && !speaking) || (!started && waited > 2500) || waited > 120000) { finishSpeech(); return; }
             speechPollTimer = setTimeout(tick, 350);
@@ -751,6 +757,8 @@ document.addEventListener("DOMContentLoaded", () => {
         if (speechPollTimer) { clearTimeout(speechPollTimer); speechPollTimer = null; }
         state.coreState = "SPEAKING";
         if (coreStateText) coreStateText.textContent = "DOOM SPEAKING";
+        // The microphone must not hear DOOM: pause hands-free listening for the duration (finishSpeech() resumes it).
+        if (state.handsFree && recognition) { try { recognition.stop(); } catch (e) {} }
 
         let outcome;
         try {

@@ -21,9 +21,21 @@ class Pyttsx3Backend:
     name = "pyttsx3"
 
     def __init__(self):
-        self.engine = None
+        # SAPI5 (COM) engines are thread-affine: an engine created on one thread hangs in runAndWait() when called from
+        # another (the VoiceEngine queue worker). Each speaking thread therefore owns its own engine.
+        self._local = threading.local()
         self._lock = threading.Lock()
+        self._active_engine = None          # engine currently inside runAndWait (for stop())
         self._init_engine()
+
+    @property
+    def engine(self):
+        """The pyttsx3 engine owned by the calling thread (None until that thread initialises one)."""
+        return getattr(self._local, "engine", None)
+
+    @engine.setter
+    def engine(self, value) -> None:
+        self._local.engine = value
 
     def _init_engine(self) -> None:
         """Initialize pyttsx3 engine with JARVIS-like voice settings."""
@@ -34,7 +46,11 @@ class Pyttsx3Backend:
                 return
             try:
                 import pyttsx3
-                self.engine = pyttsx3.init()
+                try:
+                    from pyttsx3.engine import Engine
+                    self.engine = Engine(None, False)       # not pyttsx3.init(): that caches one engine across threads
+                except ImportError:
+                    self.engine = pyttsx3.init()
                 self._setup_voice()
             except Exception as e:
                 print(f"[VOICE] pyttsx3 init failed: {e}")
@@ -91,20 +107,33 @@ class Pyttsx3Backend:
 
         try:
             with self._lock:
-                self.engine.say(text)
-                self.engine.runAndWait()
+                engine = self.engine
+                self._active_engine = engine
+                try:
+                    engine.say(text)
+                    engine.runAndWait()
+                finally:
+                    self._active_engine = None
             return BackendStatus.AVAILABLE
         except Exception as e:
             print(f"[VOICE] pyttsx3 synthesis failed: {e}")
             return BackendStatus.FAILED
 
     def stop(self) -> None:
-        """Stop current speech."""
-        if self.engine:
+        """Stop current speech. A no-op while idle (a stale stop() makes the next runAndWait() return silently)."""
+        active = self._active_engine
+        if active is None:
+            return
+
+        def _stop() -> None:
             try:
-                self.engine.stop()
+                active.stop()
             except Exception:
                 pass
+
+        stopper = threading.Thread(target=_stop, name="pyttsx3-stop", daemon=True)
+        stopper.start()
+        stopper.join(timeout=2.0)           # never block the caller on a COM call
 
     def get_voice_for_language(self, lang: str) -> Optional[str]:
         """pyttsx3 has limited multilingual support."""

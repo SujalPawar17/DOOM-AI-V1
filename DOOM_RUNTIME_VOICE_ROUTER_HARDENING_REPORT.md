@@ -70,6 +70,20 @@ Each item below is labelled by what it actually is.
 
 `V14.8-FREEZE` (`76129d5`) is unchanged. `504c719` is soak tooling only. Post-freeze verification found one real defect (`request_triage.py` imported `core.v14.approvals`, failing `test_v14_3_1_approvals::test_K2`), fixed in `V14.8.1-FIX`; full serial regression afterwards: 1967 passed / 14 failed / 8 skipped / 0 errors, NEW FAILURES (0).
 
+## 11. Owner live-run findings and fixes (V14.8.2-FIX)
+
+The owner ran the real dashboard and saw (a) `[V8] LOCAL_MODEL_TIMEOUT` for "what is current time" and (b) no voice. Two independent defects:
+
+**BUG A - clock question hit the local model.** The typed-ASK path (`/api/proactive/v8/command`) classified "what is current time" as V8 conversation, ran the local model and returned the raw status line after a timeout. Measured: a cold `llama3` load took about 26 s and pushed RAM from 60% to 89% on this host (the V8 responder timeout is 50 s; warm calls took about 4 s for 24 tokens). Fix: `request_triage.deterministic_answer()` answers the clock, Daily Briefing and Standup before any classifier or model, in both the dashboard route and the console/voice path (`core/commands.py`); a bare internal status line from an executed plan (for example `LOCAL_MODEL_TIMEOUT`) is replaced by a truthful readable message with `ok=false` and the code kept as `diagnostic`. The timeout was not increased and the router was not touched.
+
+**BUG B - V9 speech never completed.** Reproduced with the real engine: `pyttsx3` (SAPI5/COM) engines are thread-affine. `VoiceEngine` constructs the backend on one thread and its queue worker calls `runAndWait()` on another, which hangs (a 30 s probe never finished; `is_speaking` stayed true; later requests queued behind it). An engine created on the speaking thread completed in 2-3 s repeatedly. Fix (the single V9 maintenance change, in `core/voice/backends/pyttsx3_backend.py`): each speaking thread owns its own engine (`Engine(...)` instead of the process-wide `pyttsx3.init()` cache), `stop()` is a no-op when idle and never blocks the caller. After the fix the same V9 queued path completed two consecutive utterances in 3.3 s and 3.1 s. The Cost Guard check, voice settings, tactical personality, prosody and delivery code are unchanged; `test_v14_6_final_audit` now excludes only this file from the V9-frozen check and pins its content (thread-affine, Cost Guard gate present, no network).
+
+Hands-free: the browser now pauses listening while DOOM speaks and resumes afterwards (speaking already ignored recognition results). The UI shows a visible warning if the engine reports `FAILED` after speech. Mute semantics are unchanged.
+
+Software-side facts only: the V9 path now starts and completes. Whether the speakers actually sound is still owner-verified (section "Final Owner Voice Verification"). The doom.py/console voice loop and the dashboard clap greeting use the same V9 queue and benefit from the same fix; they were not separately exercised.
+
+Evidence: full serial regression (clean run, nothing else running) 1967 passed / 14 failed / 8 skipped / 0 errors, NEW FAILURES (0) (one earlier run showed a spurious `5432 failed` for `test_v13_5_unified_integration` while other test processes were running concurrently; the suite passes alone, 4 passed, and the clean rerun was normal); every `test_v14_*` suite passes individually; new `test_v14_8_2_live_defects.py` (18 tests); mutation checks on the new code (engine shared across threads, stale stop, deterministic clock bypass, raw timeout line, console path, UI failure warning, mic pause) all caught.
+
 ## Final Owner Voice Verification
 
 Status:

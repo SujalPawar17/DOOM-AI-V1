@@ -96,11 +96,17 @@ class DashboardVoice:
         return self.state()
 
     def state(self) -> Dict[str, Any]:
-        info: Dict[str, Any] = {"muted": self.is_muted(), "speaking": False, "backend": "", "available": False}
+        info: Dict[str, Any] = {"muted": self.is_muted(), "speaking": False, "backend": "", "available": False,
+                                "audio_status": ""}
         try:
             engine = self._engine()
             if engine is not None:
                 info["speaking"] = bool(engine.is_speaking())
+                try:
+                    status = engine.get_status()
+                    info["audio_status"] = str(getattr(status, "value", status) or "")
+                except Exception:
+                    pass
                 current = engine.get_current_backend() or ""
                 info["backend"] = current
                 backend = getattr(engine, "_backends", {}).get(current)

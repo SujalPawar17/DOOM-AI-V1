@@ -625,6 +625,14 @@ async def v8_authenticated_command(request: Request):
     from orchestration.executor_errors import ExecutionStatus
     from orchestration.production import prepare_v8_request
 
+    # V14.8.2: requests with a safe deterministic handler (clock, Daily Briefing, Standup) never reach the classifier or a model.
+    from core.v14.request_triage import deterministic_answer, friendly_status, split_v8_text
+    det = await asyncio.to_thread(deterministic_answer, goal)
+    if det is not None:
+        security_audit.record("REQUEST_TRIAGE", "ALLOW", det.kind.value, code="DETERMINISTIC", source="dashboard")
+        return {"ok": True, "status": "TRIAGED", "kind": det.kind.value, "diagnostic": "DETERMINISTIC",
+                "response": det.text, "owner_id": ident.owner_id}
+
     prep = prepare_v8_request(goal, identity=ident)
     if prep.plan is None:
         raw_text = f"[V8] {prep.status}" + (f": {prep.reason}" if prep.reason else "")
@@ -664,6 +672,11 @@ async def v8_authenticated_command(request: Request):
     result = execute_plan(prep.plan, identity=ident, authorized_plan_hash="")
     from orchestration.production import format_v8_execution
     response = format_v8_execution(result, intent=prep.intent)
+    parts = split_v8_text(response)
+    if parts is not None and parts[0] != "SUCCESS":
+        # A bare internal status line (e.g. LOCAL_MODEL_TIMEOUT) is not an answer: say truthfully what happened, keep the code.
+        return {"ok": False, "status": result.status.value, "diagnostic": parts[0], "response": friendly_status(parts[0]),
+                "owner_id": ident.owner_id}
     return {"ok": True, "status": result.status.value, "response": response, "owner_id": ident.owner_id}
 
 

@@ -114,7 +114,19 @@ class TestFrozenAreas(unittest.TestCase):
         self._frozen("core/stt")
 
     def test_F2_v9_voice_architecture_is_unchanged_since_the_v9_freeze(self):
-        self._frozen("core/voice", "core/cinematic_voice.py")
+        # The one authorised V9 maintenance fix (V14.8.2: thread-affine pyttsx3 engines, see test_F2b) is the only exclusion.
+        self._frozen("core/voice", "core/cinematic_voice.py", ":(exclude)core/voice/backends/pyttsx3_backend.py")
+
+    def test_F2b_the_only_v9_maintenance_change_is_the_thread_affine_pyttsx3_engine(self):
+        src = (ROOT / "core" / "voice" / "backends" / "pyttsx3_backend.py").read_text(encoding="utf-8")
+        self.assertIn("threading.local()", src)                       # per-thread SAPI engines
+        self.assertIn("cost_guard.authorize(", src)                   # Cost Guard gate unchanged
+        self.assertIn('provider="pyttsx3"', src)
+        for banned in ("edge_tts", "elevenlabs", "requests", "http"):  # still local-only, no network
+            self.assertNotIn(banned, src.lower())
+        code, out = git("diff", "--stat", V9_FREEZE, "HEAD", "--", "core/voice", "core/cinematic_voice.py")
+        changed = [line.split("|")[0].strip() for line in out.splitlines() if "|" in line]
+        self.assertLessEqual(set(changed), {"core/voice/backends/pyttsx3_backend.py"})
 
     def test_F3_v14_never_constructs_voice_or_audio(self):
         for rel in V14_RUNTIME:
