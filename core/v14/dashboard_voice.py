@@ -53,6 +53,7 @@ class DashboardVoice:
         self._saved_headless: Optional[bool] = None
         self._last_text = ""
         self._last_at = -1e9
+        self._busy_until = -1e9           # DOOM's own voice may still be audible until then (clap-sensor gate)
 
     # -- engine access (all lazy so importing this module costs nothing) -------------------------------------------
     @staticmethod
@@ -79,6 +80,19 @@ class DashboardVoice:
             engine.config.headless_mode = self._saved_headless
             self._saved_headless = None
 
+    def is_busy(self) -> bool:
+        """True while DOOM is speaking or has only just stopped: its own voice must not be mistaken for a clap or a command."""
+        try:
+            engine = self._engine()
+            if engine is not None and engine.is_speaking():
+                with self._lock:
+                    self._busy_until = max(self._busy_until, self._clock() + 1.5)
+                return True
+        except Exception:
+            pass
+        with self._lock:
+            return self._clock() < self._busy_until
+
     # -- state -----------------------------------------------------------------------------------------------------
     def is_muted(self) -> bool:
         with self._lock:
@@ -102,6 +116,9 @@ class DashboardVoice:
             engine = self._engine()
             if engine is not None:
                 info["speaking"] = bool(engine.is_speaking())
+                if info["speaking"]:
+                    with self._lock:
+                        self._busy_until = max(self._busy_until, self._clock() + 1.5)
                 try:
                     status = engine.get_status()
                     info["audio_status"] = str(getattr(status, "value", status) or "")
@@ -114,6 +131,18 @@ class DashboardVoice:
         except Exception:
             pass
         return info
+
+    def stop(self) -> Dict[str, Any]:
+        """Cut whatever is being spoken right now (a newer request has the floor). Mute state is untouched."""
+        with self._lock:
+            self._last_text, self._last_at = "", -1e9          # the same text may be spoken again right after a stop
+        try:
+            engine = self._engine()
+            if engine is not None:
+                engine.stop()
+        except Exception:
+            pass
+        return self.state()
 
     # -- speaking --------------------------------------------------------------------------------------------------
     def speak(self, text: Any, lang: Optional[str] = None) -> Dict[str, Any]:
@@ -129,6 +158,7 @@ class DashboardVoice:
             if said == self._last_text and now - self._last_at < DUPLICATE_WINDOW_S:
                 return {"status": "DUPLICATE"}
             self._last_text, self._last_at = said, now
+            self._busy_until = max(self._busy_until, now + 2.5)   # covers the gap until the engine reports speaking
         info = self.state()
         if not info["available"]:
             return {"status": "UNAVAILABLE", "reason": "NO_LOCAL_TTS_BACKEND", "backend": info["backend"]}

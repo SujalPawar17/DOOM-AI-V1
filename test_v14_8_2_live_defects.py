@@ -207,12 +207,14 @@ class TestVoiceStateAndUi(unittest.TestCase):
         self.assertIn('lastAudioStatus === "FAILED"', APP_JS)
         self.assertIn("Voice error: the local speech engine failed", APP_JS)
 
-    def test_S3_hands_free_listening_is_paused_while_speaking_and_resumed_after(self):
+    def test_S3_hands_free_keeps_listening_during_speech_and_resumes_after(self):
         speak = APP_JS.split("async function speakText", 1)[1].split("\n    syncSpeakerUi();", 1)[0]
-        self.assertIn("recognition.stop()", speak)
+        self.assertNotIn("recognition.stop()", speak)               # the mic stays live so the owner can interrupt
         finish = APP_JS.split("function finishSpeech", 1)[1].split("\n    function ", 1)[0]
         self.assertIn("recognition.start()", finish)
         self.assertIn("state.handsFree", finish)
+        onend = APP_JS.split("recognition.onend = () => {", 1)[1].split("const startHandsFree", 1)[0]
+        self.assertNotIn('state.coreState !== "SPEAKING"', onend.split("else {", 1)[0])   # restarts even while DOOM speaks
 
     def test_S4_mute_semantics_are_unchanged(self):
         self.assertIn("if (!state.voiceEnabled || !text) return;", APP_JS)
@@ -220,3 +222,291 @@ class TestVoiceStateAndUi(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestAvailabilityIsProcessWide(unittest.TestCase):
+    """Owner live run 2: /api/voice/speak answered UNAVAILABLE because is_available() looked at a per-thread engine."""
+
+    def test_V1_is_available_is_true_from_threads_that_own_no_engine(self):
+        with patch("pyttsx3.engine.Engine", FakeComEngine):
+            from core.voice.backends.pyttsx3_backend import Pyttsx3Backend
+            backend = Pyttsx3Backend()                            # constructed (probed) on this thread
+            seen = {}
+            t = threading.Thread(target=lambda: seen.update(v=backend.is_available()))
+            t.start()
+            t.join(5)
+        self.assertTrue(seen["v"])
+
+    def test_V2_a_backend_whose_probe_failed_stays_unavailable(self):
+        class Broken(FakeComEngine):
+            def __init__(self, *a, **k):
+                raise RuntimeError("no SAPI")
+        with patch("pyttsx3.engine.Engine", Broken):
+            from core.voice.backends.pyttsx3_backend import Pyttsx3Backend
+            backend = Pyttsx3Backend()
+            seen = {}
+            t = threading.Thread(target=lambda: seen.update(v=backend.is_available()))
+            t.start()
+            t.join(5)
+        self.assertFalse(seen["v"])
+
+    def test_V3_dashboard_voice_speaks_from_a_request_thread(self):
+        """Real backend object (fake COM engine) + real DashboardVoice.state() called from a non-constructing thread."""
+        from test_v14_8_voice import FakeVoice
+        from core.v14 import dashboard_voice as dv
+        with patch("pyttsx3.engine.Engine", FakeComEngine):
+            from core.voice.backends.pyttsx3_backend import Pyttsx3Backend
+            backend = Pyttsx3Backend()
+        engine = types.SimpleNamespace(config=types.SimpleNamespace(headless_mode=False), _backends={"pyttsx3": backend},
+                                       get_current_backend=lambda: "pyttsx3", is_speaking=lambda: False,
+                                       get_status=lambda: types.SimpleNamespace(value="AVAILABLE"), stop=lambda: None)
+        voice = dv.DashboardVoice()
+        voice._voice = lambda: FakeVoice(engine)
+        out = {}
+        def request():
+            with patch("core.cinematic_voice.speak") as v9:
+                out["r"] = voice.speak("System briefing is ready.")
+                out["called"] = v9.called
+        t = threading.Thread(target=request)
+        t.start()
+        t.join(10)
+        self.assertEqual((out["r"]["status"], out["called"]), ("QUEUED", True))
+
+
+class TestVoiceInputIsNeverSilent(unittest.TestCase):
+
+    def test_M1_recognition_errors_are_shown_not_only_logged(self):
+        handler = APP_JS.split("recognition.onerror = (e) => {", 1)[1].split("recognition.onend", 1)[0]
+        for code in ("not-allowed", "audio-capture", "network"):
+            self.assertIn('"%s": "' % code, handler)
+        self.assertIn("setVoiceNote(", handler)
+
+    def test_M2_the_heard_transcript_and_ignored_speech_are_visible(self):
+        self.assertIn('setVoiceNote("Heard: "', APP_JS)
+        self.assertIn("Voice input ignored: DOOM is", APP_JS)
+
+
+class TestInstantBargeIn(unittest.TestCase):
+
+    def test_B1_a_new_click_or_command_cuts_the_previous_speech_first(self):
+        goal = APP_JS.split("async function executeGoal", 1)[1].split("\n    }\n", 1)[0]
+        self.assertIn("stopSpeechNow();", goal)
+        mode = APP_JS.split("async function triggerWorkstationMode", 1)[1].split("\n    }\n", 1)[0]
+        self.assertIn("stopSpeechNow();", mode)
+        self.assertIn("/api/voice/stop", APP_JS)
+
+    def test_B2_echo_of_doom_is_ignored_but_the_owner_can_interrupt(self):
+        import json
+        import shutil
+        import subprocess
+        import tempfile
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available")
+        body = APP_JS.split("function isEchoOfSpeech", 1)[1].split("\n    }\n", 1)[0]
+        code = "function isEchoOfSpeech" + body + "\n    }\n" + """
+const spoken = "Good day, Boss Sujal. Current time is Thursday, October 08 at 04:15 PM. Workstation systems are running.";
+console.log(JSON.stringify([
+  isEchoOfSpeech("workstation systems are running", spoken),
+  isEchoOfSpeech("current time is thursday", spoken),
+  isEchoOfSpeech("who am i", spoken),
+  isEchoOfSpeech("stand up report", spoken),
+  isEchoOfSpeech("", spoken)]));
+"""
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
+            fh.write(code)
+        out = subprocess.run([node, fh.name], capture_output=True, text=True, timeout=30)
+        self.assertEqual(json.loads(out.stdout.strip().splitlines()[-1]), [True, True, False, False, True], out.stderr)
+
+    def test_B3_dashboard_voice_stop_cuts_speech_and_allows_the_same_text_again(self):
+        from test_v14_8_voice import make_voice
+        voice, engine = make_voice()
+        with patch("core.cinematic_voice.speak") as v9:
+            voice.speak("Briefing text.")
+            voice.stop()
+            self.assertEqual(engine.stopped, 1)
+            self.assertEqual(voice.speak("Briefing text.")["status"], "QUEUED", "dedupe must not swallow a repeat after a stop")
+        self.assertEqual(v9.call_count, 2)
+
+    def test_B4_stop_does_not_change_the_mute_state(self):
+        from test_v14_8_voice import make_voice
+        voice, _ = make_voice()
+        voice.set_muted(True)
+        voice.stop()
+        self.assertTrue(voice.is_muted())
+
+    def test_B5_the_stop_route_needs_a_session_and_csrf(self):
+        from fastapi.testclient import TestClient
+        import dashboard.server as dash
+        from test_v14_8_voice import DASH_ORIGIN
+        anonymous = TestClient(dash.app, base_url=DASH_ORIGIN)
+        self.assertIn(anonymous.post("/api/voice/stop", headers={"Origin": DASH_ORIGIN}).status_code, (401, 403))
+
+
+class FakeSapiVoice:
+    """Models SAPI's async Speak / WaitUntilDone / purge."""
+
+    def __init__(self, duration=5.0):
+        self.duration = duration
+        self.calls = []
+        self.started = None
+        self.purged = False
+
+    def Speak(self, text, flags=0):
+        self.calls.append((text, flags))
+        if flags & 2:
+            self.purged = True
+            self.started = None
+        elif text:
+            self.started = time.monotonic()
+
+    def WaitUntilDone(self, ms):
+        time.sleep(ms / 1000.0)
+        return self.started is None or time.monotonic() - self.started >= self.duration
+
+
+class TestBackendInterrupt(unittest.TestCase):
+
+    def make(self):
+        voice = FakeSapiVoice()
+
+        class Eng(FakeComEngine):
+            def __init__(self, *a, **k):
+                super().__init__(*a, **k)
+                self.proxy = types.SimpleNamespace(_driver=types.SimpleNamespace(_tts=voice))
+
+        patcher = patch("pyttsx3.engine.Engine", Eng)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        from core.voice.backends.pyttsx3_backend import Pyttsx3Backend
+        return Pyttsx3Backend(), voice
+
+    def test_I1_stop_purges_the_running_utterance_within_a_fraction_of_a_second(self):
+        backend, voice = self.make()
+        done = {}
+
+        def speak():
+            started = time.monotonic()
+            backend.synthesize("a very long briefing " * 5)
+            done["secs"] = time.monotonic() - started
+
+        t = threading.Thread(target=speak)
+        t.start()
+        time.sleep(0.3)
+        backend.stop()
+        t.join(5)
+        self.assertFalse(t.is_alive())
+        self.assertLess(done["secs"], 1.5, "speech must end long before its 5 s natural duration")
+        self.assertTrue(voice.purged)
+
+    def test_I2_the_next_utterance_after_a_stop_is_spoken_normally(self):
+        backend, voice = self.make()
+        t = threading.Thread(target=lambda: backend.synthesize("first " * 10))
+        t.start()
+        time.sleep(0.2)
+        backend.stop()
+        t.join(5)
+        voice.duration = 0.3
+        started = time.monotonic()
+        self.assertEqual(backend.synthesize("second").name, "AVAILABLE")
+        self.assertGreaterEqual(time.monotonic() - started, 0.25, "the second utterance must really play")
+        self.assertEqual(voice.calls[-1][0], "second")
+
+    def test_I3_stop_while_idle_does_nothing_to_the_next_utterance(self):
+        backend, voice = self.make()
+        voice.duration = 0.2
+        backend.stop()
+        self.assertEqual(backend.synthesize("hello").name, "AVAILABLE")
+        self.assertFalse(voice.purged)
+
+
+class TestClapSensorIgnoresDoomsOwnVoice(unittest.TestCase):
+    """Owner live run 3: 'Standing by, Boss.' kept cutting in - the microphone clap sensor heard DOOM's own speech as a
+    double clap, greeted, found no command and said 'Standing by' over the real answer."""
+
+    def clap(self, voice):
+        import dashboard.server as dash
+        dash.is_clap_processing = False
+        with patch("core.v14.dashboard_voice.get_dashboard_voice", return_value=voice), \
+                patch("core.cinematic_voice.speak") as spoken, \
+                patch.object(dash, "listen_for_command", return_value=None), \
+                patch.object(dash, "broadcast_hud_event"), \
+                patch.object(dash.time, "sleep"), \
+                patch.object(dash, "sound_detector", MagicMock(disabled_by_owner=False)):
+            dash.on_dashboard_clap()
+        return spoken, dash
+
+    def test_K1_a_clap_heard_while_doom_is_speaking_is_ignored(self):
+        from test_v14_8_voice import FakeEngine, make_voice
+        voice, engine = make_voice(FakeEngine(speaking=True))
+        spoken, dash = self.clap(voice)
+        spoken.assert_not_called()
+        self.assertFalse(dash.is_clap_processing)
+
+    def test_K2_a_clap_just_after_a_speak_request_is_ignored(self):
+        from test_v14_8_voice import make_voice
+        voice, _ = make_voice()
+        with patch("core.cinematic_voice.speak"):
+            voice.speak("Briefing text.")                       # queued, engine not yet reporting speaking
+        spoken, _ = self.clap(voice)
+        spoken.assert_not_called()
+
+    def test_K3_a_real_clap_while_doom_is_quiet_still_wakes_it(self):
+        from test_v14_8_voice import make_voice
+        voice, _ = make_voice()
+        spoken, _ = self.clap(voice)
+        self.assertEqual([c.args[0] for c in spoken.call_args_list],
+                         ["DOOM is online. At your service, Boss.", "Standing by, Boss."])
+
+    def test_K4_the_busy_window_expires(self):
+        from test_v14_8_voice import make_voice
+        now = {"t": 100.0}
+        voice, _ = make_voice(clock=lambda: now["t"])
+        with patch("core.cinematic_voice.speak"):
+            voice.speak("Briefing text.")
+        self.assertTrue(voice.is_busy())
+        now["t"] += 10.0
+        self.assertFalse(voice.is_busy())
+
+
+class TestMicSwitchGovernsTheClapSensor(unittest.TestCase):
+    """Owner live run 4: MIC was OFF in the UI, yet DOOM kept saying 'DOOM is online. At your service' - the server-side
+    clap sensor listens on the physical microphone independently of the browser's MIC switch, and re-triggered on itself."""
+
+    def test_O1_the_detector_loop_skips_audio_while_the_owner_switch_is_off(self):
+        src = (ROOT / "core" / "sound_detector.py").read_text(encoding="utf-8")
+        self.assertIn("if self.is_paused or self.disabled_by_owner:", src)
+
+    def test_O2_switching_off_ignores_every_clap_callback(self):
+        import dashboard.server as dash
+        dash.is_clap_processing = False
+        with patch.object(dash.sound_detector, "disabled_by_owner", True), \
+                patch("core.cinematic_voice.speak") as spoken, \
+                patch.object(dash, "broadcast_hud_event"):
+            dash.on_dashboard_clap()
+        spoken.assert_not_called()
+        self.assertFalse(dash.is_clap_processing)
+
+    def test_O3_the_status_reports_the_owner_switch(self):
+        from core.sound_detector import DOOMSoundDetector
+        detector = DOOMSoundDetector(threshold=75, auto_calibrate=False)
+        self.assertTrue(detector.get_status()["owner_enabled"])
+        detector.set_owner_enabled(False)
+        self.assertFalse(detector.get_status()["owner_enabled"])
+        detector.set_owner_enabled(True)
+        self.assertTrue(detector.get_status()["owner_enabled"])
+
+    def test_O4_the_route_needs_a_session_and_the_ui_switch_calls_it(self):
+        from fastapi.testclient import TestClient
+        import dashboard.server as dash
+        from test_v14_8_voice import DASH_ORIGIN
+        anonymous = TestClient(dash.app, base_url=DASH_ORIGIN)
+        self.assertIn(anonymous.post("/api/clap/enabled", headers={"Origin": DASH_ORIGIN}, json={"enabled": False}).status_code, (401, 403))
+        mic = APP_JS.split("function setMicEnabled", 1)[1].split("\n    }\n", 1)[0]
+        self.assertIn("syncClapSensor();", mic)
+        self.assertIn("/api/clap/enabled", APP_JS)
+
+    def test_O5_the_sensor_is_not_re_armed_while_doom_is_still_talking(self):
+        import dashboard.server as dash
+        src = Path(dash.__file__).read_text(encoding="utf-8")
+        self.assertIn("while get_dashboard_voice().is_busy() and waited < 20.0:", src)

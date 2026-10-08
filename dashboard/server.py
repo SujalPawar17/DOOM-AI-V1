@@ -195,6 +195,17 @@ def on_dashboard_clap():
     global is_clap_processing
     if is_clap_processing:
         return
+    if getattr(sound_detector, "disabled_by_owner", False):
+        return                                              # the owner's microphone switch is OFF
+    # DOOM's own voice (answers, briefings) is loud enough to look like a double clap to the microphone sensor; reacting to
+    # it greeted "Standing by, Boss." over the real answer and cut it off. Ignore claps while DOOM is speaking.
+    try:
+        from core.v14.dashboard_voice import get_dashboard_voice
+        if get_dashboard_voice().is_busy():
+            print("[CLAP SENSOR] Ignored: DOOM is speaking (its own voice is not a clap).")
+            return
+    except Exception:
+        pass
     is_clap_processing = True
     sound_detector.is_paused = True  # Pause detector while speaking & processing to prevent feedback loop
     print("\n[CLAP SENSOR] ACOUSTIC DOUBLE-CLAP DETECTED! Awakening DOOM...")
@@ -246,6 +257,15 @@ def on_dashboard_clap():
     except Exception as e:
         print(f"[DASHBOARD] Clap processing error: {e}")
     finally:
+        # Do not re-arm the sensor while DOOM is still talking (its greeting / "Standing by" would re-trigger it in a loop).
+        try:
+            from core.v14.dashboard_voice import get_dashboard_voice
+            waited = 0.0
+            while get_dashboard_voice().is_busy() and waited < 20.0:
+                time.sleep(0.25)
+                waited += 0.25
+        except Exception:
+            pass
         time.sleep(1.0)
         sound_detector.is_paused = False
         is_clap_processing = False
@@ -1593,6 +1613,17 @@ class VoiceMuteRequest(BaseModel):
     muted: bool
 
 
+class ClapEnabledRequest(BaseModel):
+    enabled: bool
+
+
+@app.post("/api/clap/enabled")
+async def clap_sensor_enabled(req: ClapEnabledRequest):
+    """The owner's MIC switch also governs the server-side clap sensor (boundary: owner session + CSRF + origin)."""
+    sound_detector.set_owner_enabled(bool(req.enabled))
+    return {"ok": True, "owner_enabled": not sound_detector.disabled_by_owner}
+
+
 @app.get("/api/tts")
 async def retired_edge_tts_endpoint():
     """Retired in V14.8. This endpoint synthesised with Edge-TTS (a cloud service) which Cost Guard blocks under HARD $0,
@@ -1604,6 +1635,13 @@ async def retired_edge_tts_endpoint():
 async def voice_state():
     from core.v14.dashboard_voice import get_dashboard_voice
     return {"ok": True, **get_dashboard_voice().state()}
+
+
+@app.post("/api/voice/stop")
+async def voice_stop():
+    """A newer request has the floor: cut the speech in progress (boundary: owner session + CSRF + origin)."""
+    from core.v14.dashboard_voice import get_dashboard_voice
+    return {"ok": True, **await asyncio.to_thread(get_dashboard_voice().stop)}
 
 
 @app.post("/api/voice/mute")

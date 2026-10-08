@@ -1,6 +1,6 @@
 from core.listen import listen_for_wake_word, listen_for_command, is_wake_phrase, listen_for_command_multilingual
 from core.cinematic_voice import speak, setup_jarvis_voice, stop_speaking, start_stop_hotkey_listener, set_language, get_current_language, get_current_language_name
-from core.commands import handle_command
+from core.commands import submit_user_input
 from core.ui_effects import show_jarvis_startup, show_listening, show_processing, show_wake_word_detected
 from core.sound_detector import sound_detector
 from core.language_manager import get_language_manager
@@ -30,7 +30,7 @@ def on_clap_awakening():
         cmd = listen_for_command()
         if cmd:
             show_processing(cmd)
-            handle_command(cmd, current_lang)
+            submit_user_input(cmd, current_lang, source="voice")
         else:
             speak("Standing by, Sujal.", lang=current_lang)
     finally:
@@ -94,7 +94,7 @@ def main_loop():
                         try:
                             stop_speaking()
                             show_processing(command)
-                            handle_command(command, current_lang)
+                            submit_user_input(command, current_lang, source="voice")
                         finally:
                             is_busy = False
                         consecutive_errors = 0
@@ -126,13 +126,13 @@ def main_loop():
                                     cleaned_command = cleaned_command.replace(w, "").strip()
                                 if cleaned_command:
                                     show_processing(cleaned_command)
-                                    handle_command(cleaned_command, current_lang)
+                                    submit_user_input(cleaned_command, current_lang, source="voice")
                                     consecutive_errors = 0
                                 else:
                                     speak("What would you like me to do, Sujal?", lang=current_lang)
                             else:
                                 show_processing(command)
-                                handle_command(command, current_lang)
+                                submit_user_input(command, current_lang, source="voice")
                                 consecutive_errors = 0
                         finally:
                             is_busy = False

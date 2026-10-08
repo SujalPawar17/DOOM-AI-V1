@@ -25,8 +25,10 @@ class Pyttsx3Backend:
         # another (the VoiceEngine queue worker). Each speaking thread therefore owns its own engine.
         self._local = threading.local()
         self._lock = threading.Lock()
-        self._active_engine = None          # engine currently inside runAndWait (for stop())
+        self._active_engine = None          # engine currently inside runAndWait
+        self._interrupt = threading.Event() # set by stop(); honoured on the speaking thread at the next word boundary
         self._init_engine()
+        self._ready = self.engine is not None   # process-wide: set by the construction-time probe, not per thread
 
     @property
     def engine(self):
@@ -56,6 +58,20 @@ class Pyttsx3Backend:
                 print(f"[VOICE] pyttsx3 init failed: {e}")
                 self.engine = None
 
+    def _speak_interruptible(self, engine, text: str) -> bool:
+        """Speak asynchronously on the SAPI voice and poll for stop(), purging on this (the speaking) thread - the only
+        place SAPI lets a speech be cut instantly. pyttsx3's own runAndWait() blocks inside a synchronous Speak() and
+        cannot be interrupted. Returns False when the driver internals are not what we expect (caller falls back)."""
+        tts = getattr(getattr(getattr(engine, "proxy", None), "_driver", None), "_tts", None)
+        if tts is None or not hasattr(tts, "WaitUntilDone"):
+            return False
+        tts.Speak(text, 1)                          # SVSFlagsAsync
+        while not tts.WaitUntilDone(40):            # 40 ms slices
+            if self._interrupt.is_set():
+                tts.Speak("", 3)                    # SVSFlagsAsync | SVSFPurgeBeforeSpeak: drop what is queued/playing
+                break
+        return True
+
     def _setup_voice(self) -> None:
         """Configure JARVIS-like voice settings (rate, volume, male voice preference)."""
         if not self.engine:
@@ -81,7 +97,8 @@ class Pyttsx3Backend:
             pass
 
     def is_available(self) -> bool:
-        return PYTTSX3_AVAILABLE and self.engine is not None
+        # Process-wide, NOT per thread: callers (dashboard request threads, the V9 worker) ask from threads that own no engine.
+        return PYTTSX3_AVAILABLE and (self._ready or self.engine is not None)
 
     def is_allowed(self, lang: Optional[str] = None) -> bool:
         """Check Cost Guard authorization for pyttsx3."""
@@ -109,9 +126,11 @@ class Pyttsx3Backend:
             with self._lock:
                 engine = self.engine
                 self._active_engine = engine
+                self._interrupt.clear()
                 try:
-                    engine.say(text)
-                    engine.runAndWait()
+                    if not self._speak_interruptible(engine, text):
+                        engine.say(text)
+                        engine.runAndWait()
                 finally:
                     self._active_engine = None
             return BackendStatus.AVAILABLE
@@ -120,20 +139,10 @@ class Pyttsx3Backend:
             return BackendStatus.FAILED
 
     def stop(self) -> None:
-        """Stop current speech. A no-op while idle (a stale stop() makes the next runAndWait() return silently)."""
-        active = self._active_engine
-        if active is None:
-            return
-
-        def _stop() -> None:
-            try:
-                active.stop()
-            except Exception:
-                pass
-
-        stopper = threading.Thread(target=_stop, name="pyttsx3-stop", daemon=True)
-        stopper.start()
-        stopper.join(timeout=2.0)           # never block the caller on a COM call
+        """Interrupt the utterance in progress (within ~40 ms, on the speaking thread). A no-op while idle (a stale
+        engine.stop() makes the next runAndWait() return silently); never blocks the caller."""
+        if self._active_engine is not None:
+            self._interrupt.set()
 
     def get_voice_for_language(self, lang: str) -> Optional[str]:
         """pyttsx3 has limited multilingual support."""

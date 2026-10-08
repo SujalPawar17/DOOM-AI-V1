@@ -645,11 +645,22 @@ document.addEventListener("DOMContentLoaded", () => {
         }
     }
 
+    // The MIC switch governs EVERY microphone listener: the browser's speech recognition and the server's clap sensor.
+    function syncClapSensor() {
+        try {
+            fetch("/api/clap/enabled", {
+                method: "POST", headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ enabled: !!state.handsFree })
+            }).catch(() => {});
+        } catch (e) {}
+    }
+
     function setMicEnabled(on) {
         micGeneration += 1;
         state.handsFree = !!on;
         persistAudioPrefs();
         syncMicUi();
+        syncClapSensor();
         if (!recognition) return;
         if (!state.handsFree) {
             try { recognition.stop(); } catch (e) {}
@@ -711,6 +722,27 @@ document.addEventListener("DOMContentLoaded", () => {
     }
 
     let lastAudioStatus = "";
+    let currentSpokenText = "";
+
+    // The newest request owns the floor: cut whatever DOOM is saying the moment the owner clicks, types or speaks.
+    function stopSpeechNow() {
+        lastSpokenText = ""; lastSpokenTime = 0; currentSpokenText = "";
+        if (speechPollTimer) { clearTimeout(speechPollTimer); speechPollTimer = null; }
+        try {
+            fetch("/api/voice/stop", { method: "POST" }).catch(() => {});
+        } catch (e) {}
+        if (state.coreState === "SPEAKING") finishSpeech();
+    }
+
+    // True when what the mic heard is (mostly) DOOM's own current speech coming back through the speakers.
+    function isEchoOfSpeech(transcript, spoken) {
+        const words = s => String(s || "").toLowerCase().replace(/[^a-z0-9\s]/g, " ").split(/\s+/).filter(Boolean);
+        const heard = words(transcript);
+        if (!heard.length) return true;
+        const said = new Set(words(spoken));
+        const hits = heard.filter(w => said.has(w)).length;
+        return hits / heard.length >= 0.5;
+    }
 
     function pollSpeechUntilSilent() {
         const startedAt = Date.now();
@@ -757,8 +789,7 @@ document.addEventListener("DOMContentLoaded", () => {
         if (speechPollTimer) { clearTimeout(speechPollTimer); speechPollTimer = null; }
         state.coreState = "SPEAKING";
         if (coreStateText) coreStateText.textContent = "DOOM SPEAKING";
-        // The microphone must not hear DOOM: pause hands-free listening for the duration (finishSpeech() resumes it).
-        if (state.handsFree && recognition) { try { recognition.stop(); } catch (e) {} }
+        currentSpokenText = clean;                          // lets the mic tell DOOM's own voice (echo) from the owner's
 
         let outcome;
         try {
@@ -788,6 +819,7 @@ document.addEventListener("DOMContentLoaded", () => {
     syncSpeakerUi();
     syncMicUi();
     syncVoiceMute();
+    syncClapSensor();
 
     if (btnVoiceToggle) {
         btnVoiceToggle.addEventListener("click", () => {
@@ -830,14 +862,25 @@ document.addEventListener("DOMContentLoaded", () => {
             const genAtCallback = micGeneration;
             if (!state.handsFree) return;
             if (genAtCallback !== micGeneration) return; // late callback after mute
-            if (state.coreState === "SPEAKING" || state.coreState === "EXECUTING" || commandInFlight) {
+            if (state.coreState === "EXECUTING" || commandInFlight) {
                 console.log("[DOOM VOICE] Ignoring speech while busy/executing.");
+                setVoiceNote("Voice input ignored: DOOM is busy (state " + state.coreState + ").", "info");
                 return;
+            }
+            if (state.coreState === "SPEAKING") {
+                // Barge-in: the owner speaking over DOOM interrupts it, unless the mic only heard DOOM itself.
+                const heardNow = event.results[event.results.length - 1][0].transcript.trim();
+                if (isEchoOfSpeech(heardNow, currentSpokenText)) {
+                    console.log("[DOOM VOICE] Ignoring echo of DOOM's own speech.");
+                    return;
+                }
+                stopSpeechNow();
             }
 
             const lastResultIndex = event.results.length - 1;
             const transcript = event.results[lastResultIndex][0].transcript.trim();
             console.log("[DOOM VOICE] Heard:", transcript);
+            if (transcript) setVoiceNote("Heard: " + transcript.slice(0, 120), "info");
 
             if (!transcript) return;
             if (!state.handsFree || genAtCallback !== micGeneration) return;
@@ -901,10 +944,21 @@ document.addEventListener("DOMContentLoaded", () => {
 
         recognition.onerror = (e) => {
             console.warn("Speech recognition error:", e.error);
+            // Voice INPUT failures must be visible (they were console-only): a blocked microphone or an unreachable
+            // browser speech service looks exactly like "DOOM does not hear me".
+            const code = String((e && e.error) || "unknown");
+            const why = {
+                "not-allowed": "Microphone blocked: allow microphone access for this page in the browser, then reload.",
+                "service-not-allowed": "This browser does not allow speech recognition for this page.",
+                "audio-capture": "No microphone was found or it is in use by another app.",
+                "network": "The browser's speech-recognition service is unreachable (it needs an internet connection)."
+            }[code];
+            if (why) setVoiceNote("Voice input: " + why, "warn");
+            else if (code !== "no-speech" && code !== "aborted") setVoiceNote("Voice input error: " + code, "warn");
         };
 
         recognition.onend = () => {
-            if (state.handsFree && state.coreState !== "SPEAKING" && state.coreState !== "EXECUTING") {
+            if (state.handsFree && state.coreState !== "EXECUTING") {
                 try { recognition.start(); } catch (err) {}
             } else {
                 state.isRecording = false;
@@ -976,6 +1030,7 @@ document.addEventListener("DOMContentLoaded", () => {
             return;
         }
         isModeExecuting = true;
+        stopSpeechNow();                                    // a new action silences the previous answer immediately
         state.coreState = "EXECUTING";
         coreStateText.textContent = `MODE: ${mode.toUpperCase()}`;
         responseMeta.textContent = `Executing ${mode.toUpperCase()} mode...`;
@@ -1616,6 +1671,7 @@ document.addEventListener("DOMContentLoaded", () => {
             return;
         }
         commandInFlight = true;
+        stopSpeechNow();                                    // a new command silences the previous answer immediately
 
         state.coreState = "EXECUTING";
         coreStateText.textContent = "DOOM EXECUTING";

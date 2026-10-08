@@ -84,6 +84,66 @@ Software-side facts only: the V9 path now starts and completes. Whether the spea
 
 Evidence: full serial regression (clean run, nothing else running) 1967 passed / 14 failed / 8 skipped / 0 errors, NEW FAILURES (0) (one earlier run showed a spurious `5432 failed` for `test_v13_5_unified_integration` while other test processes were running concurrently; the suite passes alone, 4 passed, and the clean rerun was normal); every `test_v14_*` suite passes individually; new `test_v14_8_2_live_defects.py` (18 tests); mutation checks on the new code (engine shared across threads, stale stop, deterministic clock bypass, raw timeout line, console path, UI failure warning, mic pause) all caught.
 
+## V14.8.3 — availability/barge-in/clap-gating fix (four owner live-run defects)
+
+Owner live runs surfaced four defects on top of V14.8.2:
+
+1. `/api/voice/speak` answered UNAVAILABLE from a dashboard request thread even though TTS worked — `is_available()`
+   read the calling thread's (thread-local) engine instead of a process-wide readiness flag set once at construction.
+2. Voice input failures (mic blocked, no speech service) were console-only; the owner saw nothing in the UI.
+3. "Standing by, Boss." kept cutting over real answers — the clap sensor heard DOOM's own voice through the
+   speakers as a double clap.
+4. MIC was OFF in the dashboard UI, but DOOM still greeted on a clap — the UI's MIC switch only ever governed the
+   browser's speech recognition, never the server-side physical clap sensor.
+
+**Fix:**
+- `core/voice/backends/pyttsx3_backend.py`: `is_available()` now reads a process-wide `_ready` flag set once by the
+  construction-time probe, not the per-thread engine. `stop()` is rewritten as a `threading.Event` honoured on the
+  speaking thread itself (the only thread allowed to touch that thread's SAPI engine) via raw `Speak()/WaitUntilDone()`
+  polling with a purge flag — interrupts within ~40 ms on a *warm* thread.
+- `core/v14/dashboard_voice.py`: new `is_busy()` (with a short watchdog window covering the gap between "queued" and
+  the engine reporting `is_speaking()`) and `stop()` (barge-in).
+- `core/sound_detector.py` + `dashboard/server.py`: `disabled_by_owner` + `set_owner_enabled()` gate the clap-listen
+  loop; `on_dashboard_clap()` ignores a clap while `is_busy()` and does not re-arm until speech actually finishes
+  (bounded 20 s wait); new `POST /api/clap/enabled` (session+CSRF+origin, same V14.1 boundary as every other mutating
+  route — no new security surface).
+- `dashboard/static/js/app.js`: the mic switch now also calls `/api/clap/enabled` (`syncClapSensor()`), so the
+  browser's MIC switch and the server's physical sensor can no longer disagree after the page has loaded. Hands-free
+  listening stays live during speech instead of stopping; an `isEchoOfSpeech` heuristic tells DOOM's own voice apart
+  from a genuine interruption, and `stopSpeechNow()` (`POST /api/voice/stop`) gives a new click/command/utterance the
+  floor immediately. Recognition errors are now shown via `setVoiceNote(...)`, not just logged.
+
+**Testing:** `test_v14_8_2_live_defects.py` grew from 18 to 40 tests (new classes `TestAvailabilityIsProcessWide`,
+`TestVoiceInputIsNeverSilent`, `TestInstantBargeIn`, `TestBackendInterrupt`, `TestClapSensorIgnoresDoomsOwnVoice`,
+`TestMicSwitchGovernsTheClapSensor`) — 40/40 passed. The full V14.8 family (`test_v14_8_voice.py`,
+`test_v14_8_router_policy.py`, `test_v14_8_triage_ui.py`, `test_v14_8_postfreeze.py`, `test_v14_6_final_audit.py`) —
+162/162 passed, 41 subtests. All 8 V14.1–V14.6 security/identity/approval/supervision suites re-run clean (301
+passed + subtests) — this work touches none of those contracts. 5 manual mutations (the MIC-gate check, the
+process-wide `_ready` flag, the clap-while-speaking guard, the browser barge-in call, the busy-window watchdog) each
+applied, confirmed caught, and reverted. Real (non-mocked) cross-thread smoke test against the actual SAPI engine:
+construct on one thread, confirm `is_available()` true from a second thread, speak on a third thread, `stop()` from
+the main thread — interrupted in 0.17 s. Full serial regression: 1967 passed / 14 failed / 8 skipped / 0 errors,
+identical to baseline, 0 new failures, 0 newly fixed.
+
+**Known limitation found during long-run testing (not fixed, documented honestly):** on a *brand-new* thread's very
+first-ever utterance, calling `stop()` within roughly the first second does not purge promptly — the SAPI engine's
+one-time COM/audio-device warm-up appears to block the first `WaitUntilDone()` call for several seconds before the
+interrupt is noticed. Reproduced directly: a fresh thread's first utterance, interrupted at +0.15 s, took 5.9 s to
+actually stop (never hung indefinitely — it degrades to "plays out", it does not lock up). Once a thread's engine is
+warm — which matches the real architecture: the clap-detector thread is one persistent background thread for the
+life of the process, and dashboard requests run on a small reused executor pool — 15/15 repeated interrupt cycles on
+one thread completed reliably (≤1.09 s each). Candidate fixes (pre-warming the engine at construction with a
+near-silent utterance; a tighter cold-start polling slice) all risk an audible side effect at startup that needs the
+owner's ear, not an autonomous guess, so this is left as a documented, low-severity, bounded (non-hanging) edge case
+for an explicitly-scoped follow-up.
+
+**Also found and documented (not changed):** `sound_detector.disabled_by_owner` defaults to `False` at construction,
+and `dashboard/server.py`'s startup handler arms the physical sensor immediately — so between a server restart and
+the first browser tab's `syncClapSensor()` call, the physical microphone listens regardless of the owner's last
+remembered MIC-off preference. Flipping the default to "off until the browser says otherwise" would silently disable
+the clap-wake feature for `doom.py` console/headless use (which has no browser and no MIC switch at all), so this is
+a real behavioural trade-off, not a pure bug fix — left for an explicit owner decision rather than changed here.
+
 ## Final Owner Voice Verification
 
 Status:

@@ -37,6 +37,7 @@ class DOOMSoundDetector:
         self.callback: Optional[Callable[[], None]] = None
         self._calibrated = False
         self.is_paused = False             # Set to True while DOOM is speaking/listening to avoid feedback loop
+        self.disabled_by_owner = False     # The owner's microphone switch is OFF: the sensor must not listen at all
 
 
     # ─────────────────────────────────────────────
@@ -235,7 +236,7 @@ class DOOMSoundDetector:
                     print(f"[CLAP SENSOR] Listening for double claps... (threshold={self.threshold})")
 
                     while self.is_listening:
-                        if self.is_paused:
+                        if self.is_paused or self.disabled_by_owner:
                             first_clap_time = 0.0
                             time.sleep(0.05)
                             continue
@@ -300,6 +301,11 @@ class DOOMSoundDetector:
         self.is_listening = False
         print("[CLAP SENSOR] Stop signal sent.")
 
+    def set_owner_enabled(self, enabled: bool):
+        """Owner's microphone switch: when off, the clap sensor ignores every sound until it is switched back on."""
+        self.disabled_by_owner = not bool(enabled)
+        print(f"[CLAP SENSOR] Owner microphone switch: {'ON' if enabled else 'OFF'}")
+
     def set_threshold(self, value: int):
         """Manually override the detection threshold at runtime."""
         self.threshold = value
@@ -314,6 +320,7 @@ class DOOMSoundDetector:
             "calibrated": self._calibrated,
             "clap_window": f"{self.clap_window_min}s – {self.clap_window_max}s",
             "thread_alive": self.thread.is_alive() if self.thread else False,
+            "owner_enabled": not self.disabled_by_owner,
         }
 
 
