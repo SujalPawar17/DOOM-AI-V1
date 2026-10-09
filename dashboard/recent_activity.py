@@ -18,6 +18,8 @@ import re
 import time
 from typing import Any, Dict, List, Optional
 
+from orchestration.conversation.context import exclude_sensitive_text
+
 TITLE_MAX_CHARS = 90
 DEDUPE_WINDOW_SECONDS = 10.0
 DEFAULT_LIMIT = 10
@@ -51,6 +53,22 @@ def _normalize_goal(text: str) -> str:
     return re.sub(r"\s+", " ", str(text or "").strip().lower())
 
 
+def _redact_if_sensitive(text: str) -> str:
+    """V14.14: replaces a non-empty value with a visible placeholder if it matches the existing,
+    already-tested keyword/pattern gate in orchestration/conversation/context.py
+    (exclude_sensitive_text -- the same gate already used for conversation-context assembly, not a
+    new redaction mechanism). Keyword/pattern-PROXIMITY, not a secret-VALUE-shape detector --
+    documented limitation, not assumed complete. Blank text is left blank (exclude_sensitive_text()
+    also treats blank as "excluded," but an empty field should not read as "[REDACTED]"). Callers
+    must apply this only to display text (e.g. "title") -- _normalize_goal() dedup matching must
+    always run on the original, pre-redaction goal, or two different sensitive goals would both
+    normalize to the same placeholder and incorrectly collide as duplicates."""
+    cleaned = str(text or "")
+    if cleaned.strip() and exclude_sensitive_text(cleaned):
+        return "[REDACTED]"
+    return cleaned
+
+
 def _task_items(history_dicts: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Only a TERMINAL-status task is ever shown here. core.task_engine.TaskEngine.create_task()
     inserts a task into history immediately on creation (status=CREATED) and mutates the SAME
@@ -77,7 +95,7 @@ def _task_items(history_dicts: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             "id": f"task:{t.get('task_id') or ''}",
             "category": "task",
             "status": label,
-            "title": _truncate(goal),
+            "title": _truncate(_redact_if_sensitive(goal)),
             "timestamp": ts,
             "source": "task_engine",
             "_goal_norm": _normalize_goal(goal),
@@ -142,7 +160,7 @@ def _episode_items(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             "id": f"episode:{e.get('id') or ''}",
             "category": "episode",
             "status": "Completed" if e.get("success") else "Failed",
-            "title": _truncate(goal),
+            "title": _truncate(_redact_if_sensitive(goal)),
             "timestamp": ts,
             "source": "episodic_memory",
             "_goal_norm": _normalize_goal(goal),

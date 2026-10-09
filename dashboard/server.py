@@ -414,9 +414,31 @@ async def get_recent_activity(request: Request, limit: int = 10):
     owner = str(sess.get("owner_id") or "")
     return {"ok": True, **build_recent_activity(owner, limit=limit)}
 
+def _redact_if_sensitive(text: str) -> str:
+    """V14.14: replaces a non-empty value with a visible placeholder if it matches the existing,
+    already-tested keyword/pattern gate in orchestration/conversation/context.py
+    (exclude_sensitive_text -- the same gate already used for conversation-context assembly, not a
+    new redaction mechanism). This is a keyword/pattern-PROXIMITY filter (api_key=, password=,
+    bearer, cookie, csrf_token, etc.) -- NOT a secret-VALUE-shape detector; a bare high-entropy
+    string with no adjacent keyword would not be caught. Documented limitation, not assumed
+    complete. Blank text is left blank: exclude_sensitive_text() also treats blank text as
+    "excluded," but turning an empty field into "[REDACTED]" would be misleading (implying
+    something was hidden when nothing was there)."""
+    from orchestration.conversation.context import exclude_sensitive_text
+    cleaned = str(text or "")
+    if cleaned.strip() and exclude_sensitive_text(cleaned):
+        return "[REDACTED]"
+    return cleaned
+
 @app.get("/api/logs")
 async def get_command_logs(limit: int = 20):
-    """Fetches command audit logs with latency benchmarks from Memory 2.0."""
+    """Fetches command audit logs with latency benchmarks from Memory 2.0.
+
+    V14.14: user_command/response_text are redacted (see _redact_if_sensitive) before ever reaching
+    a response. "status" no longer fabricates "SUCCESS" for every row -- the command_logs table has
+    no outcome column at all (confirmed: no schema change made here), so there was never real data
+    backing that claim. status is now omitted (None) and the frontend renders an honest, neutral
+    "Unknown" badge for it instead of defaulting to error styling."""
     if not postgres_manager.is_connected():
         return {"logs": []}
     query = "SELECT id, user_command, response_text, tools_used, latency_ms, created_at FROM command_logs ORDER BY created_at DESC LIMIT %s;"
@@ -429,12 +451,12 @@ async def get_command_logs(limit: int = 20):
                 tools_str = ", ".join(tools) if isinstance(tools, list) else str(tools)
                 logs.append({
                     "id": r.get("id"),
-                    "user_input": r.get("user_command", ""),
-                    "response": r.get("response_text", ""),
+                    "user_input": _redact_if_sensitive(r.get("user_command", "")),
+                    "response": _redact_if_sensitive(r.get("response_text", "")),
                     "model_used": "GROQ" if os.getenv("GROQ_API_KEY") else "FALLBACK",
                     "tool_called": tools_str if tools_str and tools_str != "[]" else "Direct Intent",
                     "latency_ms": round(float(r.get("latency_ms", 0.0)), 2),
-                    "status": "SUCCESS",
+                    "status": None,
                     "created_at": str(r.get("created_at", ""))
                 })
     return {"logs": logs, "count": len(logs)}

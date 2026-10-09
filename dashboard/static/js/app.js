@@ -1813,17 +1813,26 @@ document.addEventListener("DOMContentLoaded", () => {
             }
 
             auditTableBody.innerHTML = logs.map(l => {
-                const isSuccess = (l.status || '').toUpperCase() === 'SUCCESS';
-                const statusClass = isSuccess ? 'success' : 'error';
-                const dotColor = isSuccess ? 'var(--green)' : 'var(--red)';
+                // V14.14: a null/missing status (command_logs never recorded a real outcome) is a
+                // genuine third state -- neutral "Unknown" -- never defaulted to success OR error.
+                // Only a status the backend actually recorded drives success/error styling.
+                const rawStatus = l.status;
+                const hasStatus = rawStatus !== null && rawStatus !== undefined && String(rawStatus).trim() !== '';
+                const isSuccess = hasStatus && String(rawStatus).toUpperCase() === 'SUCCESS';
+                const statusClass = !hasStatus ? '' : (isSuccess ? 'success' : 'error');
+                const dotClass = !hasStatus ? '' : (isSuccess ? 'activity-dot-success' : 'activity-dot-error');
+                const dotColor = !hasStatus ? 'var(--text-muted)' : (isSuccess ? 'var(--green)' : 'var(--red)');
+                const statusLabel = !hasStatus ? 'Unknown' : String(rawStatus);
+                const dotIcon = !hasStatus
+                    ? '<circle cx="12" cy="12" r="3"/>'
+                    : (isSuccess
+                        ? '<polyline points="20 6 9 17 4 12"/>'
+                        : '<line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>');
                 return `
                 <div class="activity-item">
-                    <div class="activity-timeline-dot ${isSuccess ? 'activity-dot-success' : 'activity-dot-error'}">
+                    <div class="activity-timeline-dot ${dotClass}">
                         <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="${dotColor}" stroke-width="2">
-                            ${isSuccess
-                                ? '<polyline points="20 6 9 17 4 12"/>'
-                                : '<line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>'
-                            }
+                            ${dotIcon}
                         </svg>
                     </div>
                     <div class="activity-content">
@@ -1835,7 +1844,7 @@ document.addEventListener("DOMContentLoaded", () => {
                             <span class="activity-meta-pill">${escapeHtml(l.model_used || 'auto')}</span>
                             <span class="activity-meta-pill">${escapeHtml(l.tool_called || 'direct')}</span>
                             <span class="activity-meta-pill">${l.latency_ms ? l.latency_ms + 'ms' : '-'}</span>
-                            <span class="activity-meta-pill ${statusClass}">${l.status || 'UNKNOWN'}</span>
+                            <span class="activity-meta-pill ${statusClass}">${escapeHtml(statusLabel)}</span>
                         </div>
                     </div>
                 </div>`;
