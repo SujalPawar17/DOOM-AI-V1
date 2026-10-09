@@ -146,7 +146,7 @@ class DoomOS:
         none is needed.
 
         V14.9.2 PHASE 2: when `text` plausibly concerns current work/activity, refreshes from the
-        IDE/git adapters first (bounded, read-only) so this isn't just whatever was last refreshed
+        IDE/git evidence first (bounded, read-only) so this isn't just whatever was last refreshed
         elsewhere -- not for an ordinary unrelated request."""
         context: Dict[str, Any] = {"input_source": source}
         try:

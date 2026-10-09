@@ -359,13 +359,33 @@ def is_context_sensitive(text: str) -> bool:
 def refresh_from_ide(store: Optional[WorkContextStore] = None) -> None:
     """Pull adapter evidence (IDE process inspection, then git for any resolved workspace) and apply
     it. Best-effort and silent on failure: a missing/errored adapter leaves fields unknown, it never
-    raises into a caller that only wanted a snapshot."""
+    raises into a caller that only wanted a snapshot.
+
+    V14.9.3: "the IDE adapter found nothing this cycle" (closed, or now ambiguous) and "the IDE
+    resolved to a DIFFERENT workspace than before" are both themselves fresh IDE-tier evidence --
+    evidence of absence/change -- and are applied with the same clear_field()/update_field()
+    precedence rule as a normal set: they can retire a previously-held IDE/GIT-sourced field (same
+    rank, same tier) but can never touch a USER-sourced one. Without this, a closed IDE or a
+    workspace switch to an unconfigured root left the OLD workspace/repository/branch/project in
+    the store forever, presented as if still live (the gap this phase's audit found)."""
     store = store or get_work_context_store()
+    prev_workspace = store.snapshot().workspace.value
     try:
         from core.v14.work_context_ide import collect_ide_evidence
         evidence = collect_ide_evidence()
     except Exception:
         evidence = {}
+    new_workspace = evidence.get("workspace")
+    workspace_changed_or_lost = new_workspace != prev_workspace
+
+    if not evidence:
+        for name in ("ide", "workspace", "current_file", "project"):
+            store.clear_field(name, Evidence.IDE)
+        if workspace_changed_or_lost:
+            for name in ("repository", "branch"):
+                store.clear_field(name, Evidence.GIT)
+        return
+
     for name in ("ide", "workspace", "current_file"):
         if name in evidence and evidence[name]:
             store.update_field(name, evidence[name], Evidence.IDE, confidence=0.8)
@@ -389,3 +409,11 @@ def refresh_from_ide(store: Optional[WorkContextStore] = None) -> None:
             # reachable: resolved_root itself comes from an IDE-resolved workspace name -- kept as
             # a documented, defensive fallback for a future non-IDE-derived git evidence source).
             store.update_field("project", git_evidence["repository"], Evidence.GIT, confidence=0.6)
+    elif workspace_changed_or_lost:
+        # V14.9.3: the (new, different) workspace isn't a configured root we can resolve git
+        # evidence for -- a previously-held repository/branch belonged to the OLD workspace and is
+        # now stale, not just unverified this cycle. Does NOT fire when the workspace is unchanged
+        # and git merely timed out/failed transiently -- that must not flicker a real answer to
+        # unknown over one bad probe.
+        for name in ("repository", "branch"):
+            store.clear_field(name, Evidence.GIT)
