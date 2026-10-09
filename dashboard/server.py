@@ -1862,7 +1862,16 @@ class AgentTerminalRunRequest(BaseModel):
 @app.get("/api/agent/models")
 async def get_agent_models():
     """The routing policy as it really is: only the approved providers (NVIDIA -> Groq -> Ollama), each with its real model,
-    priority, HARD $0 eligibility and availability. No decorative provider cards; paid providers never appear."""
+    priority, HARD $0 eligibility and availability. No decorative provider cards; paid providers never appear.
+
+    V14.13: "active" is resolved via model_router.route("general") -- the SAME real selection call
+    GET /api/system/intelligence already uses -- instead of re-deriving it from the matrix's static
+    is_enabled_for_routing flag alone. The matrix is a health-check-based eligibility snapshot; it
+    never consults the provider circuit breaker or a live Cost Guard runtime authorization, so the two
+    could previously disagree about what's actually active right now (e.g. a provider's circuit
+    breaker open, or Cost Guard currently blocking it, while the health check still looked fine) --
+    Home's MODEL chip, Chat's Routed Model sidebar, and System's Intelligence Matrix must always agree,
+    since they describe the same real state."""
     from core.v14 import provider_policy
     matrix = model_router.get_intelligence_matrix()
     models_list = []
@@ -1873,13 +1882,14 @@ async def get_agent_models():
             "status": m["status"], "enabled": m["is_enabled"], "available": m["is_available"],
             "routable": bool(m["is_enabled_for_routing"]), "desc": m["role"],
         })
-    active = next((m for m in models_list if m["routable"]), None)
+    active_id = model_router.route("general").name
+    active = next((m for m in models_list if m["id"] == active_id), None)
     models_list.append({
         "id": "auto", "name": "Auto-Router", "model": (active or {}).get("model", ""), "priority": 0, "kind": "AUTO",
         "eligibility": "POLICY", "reasons": [], "cost_tier": "POLICY", "status": "ACTIVE" if active else "LOCAL_FALLBACK",
         "enabled": True, "available": True, "routable": True,
         "desc": "NVIDIA, then Groq, then local Ollama - only providers eligible under HARD $0",
-        "active_provider": (active or {}).get("id", "fallback"),
+        "active_provider": active_id,
     })
     return {"models": models_list, "policy": {"order": list(provider_policy.ROUTING_ORDER), "evidence_checked_on":
             provider_policy.EVIDENCE_CHECKED_ON, "paid_providers_excluded": sorted(provider_policy.PAID_PROVIDERS)},
