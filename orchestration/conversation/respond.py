@@ -318,9 +318,15 @@ def execute_respond(step: PlanStep, plan: GoalPlan) -> Tuple[str, str]:
     # V14.9.1: verified current-work context (core/v14/work_context.py), independent of the
     # situation/safe_context relevance gates above -- this is purely additive and never changes
     # whether situation/safe_context themselves fire. "" (nothing known) adds nothing.
+    # V14.9.2 PHASE 2: for a request that plausibly concerns current work/activity, refresh the IDE/
+    # git evidence first (bounded, read-only, cheap) so the block below isn't just whatever was last
+    # refreshed elsewhere -- but NOT for an ordinary unrelated question, to avoid paying that cost
+    # on every single turn.
     extras = []
     try:
-        from core.v14.work_context import render_prompt_block
+        from core.v14.work_context import is_context_sensitive, refresh_from_ide, render_prompt_block
+        if is_context_sensitive(effective_text):
+            refresh_from_ide()
         wc_block = render_prompt_block()
         if wc_block:
             extras.append(wc_block)

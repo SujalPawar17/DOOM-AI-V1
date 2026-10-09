@@ -105,6 +105,19 @@ _FAKE_OUTPUT = re.compile(
     r"\b\d+\s+directories?,\s*\d+\s+files?\b"
     r")")
 
+# V14.9.2: a fabricated PROGRESS/COMPLETION claim about a task or project -- distinct from _CLAIM's
+# "I did X" action verbs above (neither "finished" nor a bare percentage like "90% complete" was
+# covered there). Work Context specifically raises this risk: once the model is shown a real
+# current task/project name, it has something concrete to fabricate a false completion status
+# about, where before it had nothing to anchor such a claim to. "I'll let you know when it's done"
+# (future/conditional) is deliberately NOT matched; only a claim that something already IS done.
+_PROGRESS_CLAIM = re.compile(
+    r"(?i)\b("
+    r"\d{1,3}\s*%\s*(?:complete|done|finished)|"
+    r"i(?:'ve| have)?\s+finished\b|"
+    r"(?:is|are|it'?s)\s+(?:now\s+)?(?:fully\s+)?(?:complete|finished)\b"
+    r")")
+
 
 def _has_simulated_transcript(text: str) -> bool:
     """A prompt-like line followed within a couple of lines by further non-prompt content is the
@@ -140,7 +153,7 @@ def claims_unexecuted_action(response_text: Any) -> bool:
     if _REFUSAL.search(text):
         return False
     return bool(_CLAIM.search(text) or _EXEC_NARRATION.search(text) or _FAKE_OUTPUT.search(text)
-                or _has_simulated_transcript(text))
+                or _PROGRESS_CLAIM.search(text) or _has_simulated_transcript(text))
 
 
 def truthfulness_violation(allowed_to_execute: bool, executed: bool, response_text: str) -> bool:

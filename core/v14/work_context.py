@@ -19,6 +19,7 @@ authorization, approval or the executor, and nothing here can cause an action to
 
 from __future__ import annotations
 
+import re
 import threading
 import time
 from dataclasses import dataclass, field, replace
@@ -165,7 +166,14 @@ class WorkContextStore:
 
     def set_user_task(self, activity_type: ActivityType, description: str) -> None:
         """An explicit owner statement ("I'm working on X") — the highest-precedence update, and it
-        also retires whatever CURRENT task preceded it into RECENT (never silently rotated away)."""
+        also retires whatever CURRENT task preceded it into RECENT (never silently rotated away).
+
+        V14.9.2 project corroboration: if `description` names the SAME project an independent
+        source (IDE/GIT) already verified, promote it to `project` under USER evidence (rank 0).
+        This is cross-validation of an explicit statement against already-verified evidence, never
+        a guess from the statement alone -- without a matching, independently-verified workspace/
+        repository already on file, `project` is left untouched (stays unknown unless something
+        else sets it)."""
         now = self._clock()
         desc = _truncate(description, 240)
         with self._lock:
@@ -174,14 +182,29 @@ class WorkContextStore:
             if previous.value and previous.value != desc:
                 recent = (RecentItem(text=previous.value, at=previous.updated_at or now,
                                      source=previous.source or Evidence.USER),) + recent[: MAX_RECENT - 1]
-            self._ctx = replace(
-                self._ctx,
+            fields: Dict[str, TrackedField] = dict(
                 current_task=TrackedField(desc, Evidence.USER, 1.0, now),
                 activity_type=TrackedField(activity_type.value, Evidence.USER, 1.0, now),
                 activity_status=TrackedField("ACTIVE", Evidence.USER, 1.0, now),
-                recent=recent,
-                last_updated=now,
             )
+            for corroborator in (self._ctx.workspace, self._ctx.repository):
+                if corroborator.value and corroborator.value.strip().lower() == desc.strip().lower():
+                    fields["project"] = TrackedField(corroborator.value, Evidence.USER, 1.0, now)
+                    break
+            self._ctx = replace(self._ctx, recent=recent, last_updated=now, **fields)
+
+    def set_user_project(self, name: str) -> None:
+        """An explicit, UNAMBIGUOUS project statement ("I'm working on the DOOM project" / "my
+        project is DOOM") -- the word "project" makes the statement unambiguous on its own, so this
+        always wins (USER evidence, rank 0) with no corroboration required, unlike set_user_task's
+        corroboration rule above for a plain, possibly-just-a-task description."""
+        now = self._clock()
+        cleaned = _truncate(name, 120)
+        if not cleaned:
+            return
+        with self._lock:
+            # USER is rank 0 (highest precedence) -- always wins, same as set_user_task above.
+            self._ctx = replace(self._ctx, project=TrackedField(cleaned, Evidence.USER, 1.0, now), last_updated=now)
 
     def reset_for_tests(self) -> None:
         with self._lock:
@@ -215,6 +238,7 @@ def use_work_context_store_for_tests(store: Optional[WorkContextStore]) -> None:
 
 _PROMPT_LABELS: Tuple[Tuple[str, str], ...] = (
     ("activity_type", "Activity"),
+    ("project", "Project"),  # V14.9.2: rendered now that it has real, verified sources (IDE/GIT/USER)
     ("ide", "IDE"),
     ("workspace", "Workspace"),
     ("repository", "Repository"),
@@ -231,16 +255,46 @@ WORK_CONTEXT_TRUTHFULNESS_NOTICE = (
 )
 
 
+# V14.9.2: "project" is rendered only from a source reliable enough to name a project (see
+# PHASE 3 of V14_9_2_LIVE_WORK_CONTEXT_REPORT.md) -- a MEMORY or INFERENCE-sourced "project" value
+# may exist in the store (update_field accepts any Evidence) but is never shown as if confirmed.
+_PROJECT_RELIABLE_SOURCES = frozenset({Evidence.USER, Evidence.IDE, Evidence.GIT, Evidence.DOOM_TASK})
+
+
+def reliable_project(ctx: WorkContext) -> Optional[str]:
+    """The project name IF its source is reliable enough to name one, else None -- the one place
+    this filter is implemented; core/v14/request_triage.py's deterministic query answers use this
+    directly instead of re-checking field.source themselves."""
+    field = ctx.project
+    if field.value and field.source in _PROJECT_RELIABLE_SOURCES:
+        return field.value
+    return None
+
+
 def _label_pairs(ctx: WorkContext) -> List[Tuple[str, str]]:
-    return [(label, getattr(ctx, name).value) for name, label in _PROMPT_LABELS if getattr(ctx, name).value]
+    pairs = []
+    for name, label in _PROMPT_LABELS:
+        field = getattr(ctx, name)
+        if not field.value:
+            continue
+        if name == "project" and field.source not in _PROJECT_RELIABLE_SOURCES:
+            continue
+        pairs.append((label, field.value))
+    return pairs
 
 
 def _evidence_sources(ctx: WorkContext) -> List[str]:
+    """Only counts sources for fields that are actually rendered by _label_pairs (an unreliable,
+    not-shown "project" source must not appear in the Evidence line either)."""
     out: List[str] = []
     for name, _label in _PROMPT_LABELS:
-        source = getattr(ctx, name).source
-        if source is not None and source.value not in out:
-            out.append(source.value)
+        field = getattr(ctx, name)
+        if not field.value or field.source is None:
+            continue
+        if name == "project" and field.source not in _PROJECT_RELIABLE_SOURCES:
+            continue
+        if field.source.value not in out:
+            out.append(field.source.value)
     return sorted(out, key=lambda v: Evidence(v).rank)
 
 
@@ -277,6 +331,31 @@ def render_prompt_block(snapshot: Optional[WorkContext] = None) -> str:
     return f"{WORK_CONTEXT_TRUTHFULNESS_NOTICE}\n<work_context>\nCurrent work context:\n{body}\n</work_context>"
 
 
+# V14.9.2 PHASE 2: a broad, deliberately over-inclusive HEURISTIC for "does this request concern
+# current work/activity" -- NOT a classifier of what to answer (request_triage's WORK_QUERY_* kinds
+# already do that, precisely, for the exact phrasings they match, and already call refresh_from_ide
+# themselves). This is only a gate deciding whether the RESPOND/Context-Fusion path (which answers
+# via the model for everything else) should pay a bounded, read-only refresh first. A false positive
+# here costs one extra bounded, read-only refresh (harmless); a false negative just means the model
+# sees whatever was last refreshed (the pre-V14.9.2 behaviour, not a regression).
+_CONTEXT_SENSITIVE = re.compile(
+    r"(?i)\b("
+    r"what\s+am\s+i\s+working\s+on|my\s+current\s+(?:task|project|work|activity)|"
+    r"what\s+project|current\s+project|current\s+work|that\s+project|this\s+project|"
+    r"the\s+status|what'?s\s+the\s+status|status\s+of\s+(?:my|this|that|it)|"
+    r"what\s+was\s+i\s+(?:doing|working\s+on)|what\s+did\s+i\s+work\s+on|"
+    r"continue\s+what\s+i\s+was|where\s+are\s+we|"
+    r"how'?s\s+(?:my|the)\s+(?:work|project|progress)|what\s+about\s+(?:that|this)\s+project|"
+    r"pick\s+up\s+where|what\s+i(?:'m| am)\s+working\s+on"
+    r")\b")
+
+
+def is_context_sensitive(text: str) -> bool:
+    """True for a broad family of phrasings that plausibly concern current work/activity (see the
+    comment above _CONTEXT_SENSITIVE for why over-inclusive is the safe direction here)."""
+    return bool(_CONTEXT_SENSITIVE.search(str(text or "")))
+
+
 def refresh_from_ide(store: Optional[WorkContextStore] = None) -> None:
     """Pull adapter evidence (IDE process inspection, then git for any resolved workspace) and apply
     it. Best-effort and silent on failure: a missing/errored adapter leaves fields unknown, it never
@@ -290,6 +369,11 @@ def refresh_from_ide(store: Optional[WorkContextStore] = None) -> None:
     for name in ("ide", "workspace", "current_file"):
         if name in evidence and evidence[name]:
             store.update_field(name, evidence[name], Evidence.IDE, confidence=0.8)
+    if evidence.get("workspace"):
+        # V14.9.2: the IDE's workspace folder IS its "project" for a single-workspace IDE -- same
+        # evidence, same call, not a second guess. IDE runs before GIT below so the common case
+        # (both resolve, same name) is deterministic rather than an arbitrary same-rank race.
+        store.update_field("project", evidence["workspace"], Evidence.IDE, confidence=0.7)
     resolved_root = evidence.get("resolved_workspace_root")
     if resolved_root:
         try:
@@ -300,3 +384,8 @@ def refresh_from_ide(store: Optional[WorkContextStore] = None) -> None:
         for name in ("repository", "branch"):
             if name in git_evidence and git_evidence[name]:
                 store.update_field(name, git_evidence[name], Evidence.GIT, confidence=0.9)
+        if git_evidence.get("repository") and not evidence.get("workspace"):
+            # Only reached when IDE itself could not name a workspace (today this branch is not
+            # reachable: resolved_root itself comes from an IDE-resolved workspace name -- kept as
+            # a documented, defensive fallback for a future non-IDE-derived git evidence source).
+            store.update_field("project", git_evidence["repository"], Evidence.GIT, confidence=0.6)

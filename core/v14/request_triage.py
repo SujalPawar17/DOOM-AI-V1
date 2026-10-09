@@ -85,6 +85,17 @@ _WORK_QUERY_RECENT = re.compile(
     r"(?i)^\W*what\s+(?:did\s+i\s+work\s+on|have\s+i\s+(?:recently\s+)?been\s+working\s+on)(?:\s+recently)?\W*$")
 _WORK_QUERY_STATUS = re.compile(r"(?i)^\W*what(?:'s| is)\s+the\s+status\s+of\s+(?P<subject>.+?)\W*$")
 
+# V14.9.2 PHASE 3: an UNAMBIGUOUS project statement -- the word "project" makes it clear the owner
+# is naming a project, not just describing a task (unlike the generic "I'm working on X" below,
+# which may name either; see core/v14/work_context.py:WorkContextStore.set_user_task's corroboration
+# rule for that ambiguous case). Checked first in _work_set_text so e.g. "I'm working on the DOOM
+# project" (which also matches _WORK_SET below) is handled as a project statement, not just a task.
+_PROJECT_SET = re.compile(
+    r"(?i)^\W*(?:i(?:'m| am)\s+working\s+on\s+project\s+(?P<name1>.+?)|"
+    r"i(?:'m| am)\s+working\s+on\s+(?:the\s+)?(?P<name2>.+?)\s+project|"
+    r"my\s+project\s+is\s+(?P<name3>.+?)|"
+    r"the\s+project\s+is\s+(?P<name4>.+?))\W*$")
+
 _WORK_VERB_TO_ACTIVITY = {
     "working": "DEVELOPMENT", "debugging": "DEBUGGING", "researching": "RESEARCH",
     "investigating": "RESEARCH", "documenting": "DOCUMENTATION", "writing": "DOCUMENTATION",
@@ -106,7 +117,7 @@ def classify(text: str) -> TriageKind:
         return TriageKind.WORK_QUERY_RECENT
     if _WORK_QUERY_STATUS.match(clean):
         return TriageKind.WORK_QUERY_STATUS
-    if _WORK_SET.match(clean):
+    if _WORK_SET.match(clean) or _PROJECT_SET.match(clean):
         return TriageKind.WORK_SET
     if _QUESTION_START.match(clean):
         return TriageKind.CONVERSATION            # questions and explanations are answered, even when they mention a verb
@@ -131,6 +142,15 @@ DETERMINISTIC_KINDS = frozenset({
 
 
 def _work_set_text(clean: str) -> str:
+    from core.v14.work_context import ActivityType, get_work_context_store
+    pm = _PROJECT_SET.match(clean)
+    if pm:
+        name = next((g for g in pm.groups() if g), "").strip().rstrip(".")
+        if name:
+            store = get_work_context_store()
+            store.set_user_project(name)
+            store.set_user_task(ActivityType.DEVELOPMENT, name)
+            return f"Noted - you're working on the {name} project."
     m = _WORK_SET.match(clean)
     if not m:
         return "I didn't catch what you're working on. Try \"I'm working on <something>\"."
@@ -138,7 +158,6 @@ def _work_set_text(clean: str) -> str:
     desc = m.group("desc").strip().rstrip(".")
     if not desc:
         return "I didn't catch what you're working on. Try \"I'm working on <something>\"."
-    from core.v14.work_context import ActivityType, get_work_context_store
     activity_name = _WORK_VERB_TO_ACTIVITY.get(verb, "OTHER")
     get_work_context_store().set_user_task(ActivityType(activity_name), desc)
     return f"Noted - you're working on {desc}."
@@ -149,10 +168,12 @@ def _field_phrase(label: str, field) -> Optional[str]:
 
 
 def _work_query_current_text() -> str:
-    from core.v14.work_context import get_work_context_store, refresh_from_ide
+    from core.v14.work_context import get_work_context_store, refresh_from_ide, reliable_project
     refresh_from_ide()
     ctx = get_work_context_store().snapshot()
+    project = reliable_project(ctx)
     parts = [p for p in (
+        f"Project: {project}" if project else None,
         _field_phrase("Task", ctx.current_task),
         _field_phrase("Workspace", ctx.workspace),
         _field_phrase("IDE", ctx.ide),
@@ -176,10 +197,12 @@ def _work_query_recent_text() -> str:
 def _work_query_status_text(clean: str) -> str:
     m = _WORK_QUERY_STATUS.match(clean)
     subject = m.group("subject").strip().rstrip("?.") if m else ""
-    from core.v14.work_context import get_work_context_store, refresh_from_ide
+    from core.v14.work_context import get_work_context_store, refresh_from_ide, reliable_project
     refresh_from_ide()
     ctx = get_work_context_store().snapshot()
+    project = reliable_project(ctx)
     known = [p for p in (
+        f"project: {project}" if project else None,
         _field_phrase("current task", ctx.current_task), _field_phrase("branch", ctx.branch),
         _field_phrase("workspace", ctx.workspace),
     ) if p]
