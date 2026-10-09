@@ -2913,6 +2913,7 @@ document.addEventListener("DOMContentLoaded", () => {
     loadToolsCatalogue();
     updateMusicUI();
     loadWorkContext();
+    loadRecentActivity();
 
     // V14.10: Current Work panel (Home) -- the canonical, evidence-sourced Work Context API
     // (core/v14/work_context.py via GET /api/work_context, already used by request_triage's
@@ -2958,6 +2959,53 @@ document.addEventListener("DOMContentLoaded", () => {
             card.dataset.state = "error";
             badge.textContent = "Unavailable";
             body.textContent = "Current work context is unavailable right now.";
+        }
+    }
+
+    // V14.11: Recent Activity (Home) -- a read-only, deduplicated projection over existing
+    // canonical records (GET /api/activity/recent: task history, episodic memory, proactive
+    // approvals; see dashboard/recent_activity.py). Fetched exactly ONCE, at initial page load only
+    // (deliberately NOT re-fetched on every Home-view-switch like loadWorkContext() -- this function
+    // only ever APPENDS rows, so a repeated call would duplicate them; this history also doesn't
+    // change moment-to-moment the way live IDE/git state does, so a single load-time fetch is
+    // sufficient and avoids both duplicate rows and an unnecessary extra call). Populates the feed
+    // BEFORE any client-typed-command entry exists, in newest-first order (already sorted server-
+    // side); addHomeActivity() below is completely untouched and keeps prepending new typed commands
+    // above these on top, since a just-typed command is always more recent than any historical record.
+    const ACTIVITY_DOT_TONE = {
+        "Completed": "ok", "Approved": "ok",
+        "Failed": "err", "Rejected": "err", "Expired": "err", "Revoked": "err",
+        "Pending approval": "warn", "Cancelled": "warn", "Partially completed": "warn", "Needs recovery": "warn",
+    };
+    async function loadRecentActivity() {
+        const feed = document.getElementById("home-recent-activity");
+        if (!feed) return;
+        try {
+            const res = await fetch("/api/activity/recent");
+            if (res.status === 401 || res.status === 403) return; // ASK locked -- stay on the empty state, not an error
+            if (!res.ok) return; // a genuine failure here degrades to "no backend activity shown", never a fake row
+            const data = await res.json();
+            const items = (data && data.items) || [];
+            if (!items.length) return; // genuinely empty -- the existing empty-state placeholder stays
+            const emptyState = document.getElementById("home-activity-empty");
+            if (emptyState) emptyState.remove();
+            items.forEach((it) => {
+                const row = document.createElement("div");
+                row.className = "home-activity-item";
+                const dot = document.createElement("span");
+                dot.className = "hai-dot" + (ACTIVITY_DOT_TONE[it.status] ? " hai-dot-" + ACTIVITY_DOT_TONE[it.status] : "");
+                const text = document.createElement("span");
+                text.className = "hai-text";
+                text.textContent = `${it.status}: ${it.title}`;
+                const timeEl = document.createElement("span");
+                timeEl.className = "hai-time";
+                timeEl.textContent = new Date(it.timestamp * 1000).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'});
+                row.appendChild(dot); row.appendChild(text); row.appendChild(timeEl);
+                feed.appendChild(row);
+            });
+        } catch (e) {
+            // A genuine fetch failure (network/parse) leaves the feed exactly as it already was --
+            // never a fabricated row, and the honest empty state remains if nothing else populated it.
         }
     }
 

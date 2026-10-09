@@ -2552,6 +2552,44 @@ class ProactiveStore:
         finally:
             self._release(conn)
 
+    def list_recent_approvals_for_activity(self, owner_id: str, limit: int = 20) -> List[Dict[str, Any]]:
+        """V14.11: a separate, deliberately narrower read for the dashboard's Recent Activity feed.
+        Does not call or modify list_hud_approvals() above, and returns an even smaller field set
+        than its already-filtered dashboard route (server.py's /api/proactive/approvals) -- no
+        param_hash/binding_hash/csrf_binding_id/decision_session_id/action_hash/owner_id, since none
+        of those are needed to show a label and a timestamp. Adds a genuine creation timestamp
+        (list_hud_approvals never selects it -- only valid_until), so this feed never has to guess
+        or fabricate a time for an approval entry."""
+        conn = self._conn()
+        if not conn:
+            return []
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT approval_id, action_type, risk_class, status,
+                           EXTRACT(EPOCH FROM valid_until), EXTRACT(EPOCH FROM created_at)
+                    FROM world_approval_requests
+                    WHERE owner_id = %s
+                    ORDER BY created_at DESC
+                    LIMIT %s
+                    """,
+                    (owner_id, int(limit)),
+                )
+                rows = cur.fetchall()
+            return [
+                {
+                    "approval_id": r[0], "action_type": r[1], "risk_class": r[2], "status": r[3],
+                    "valid_until": float(r[4]) if r[4] is not None else None,
+                    "created_at": float(r[5]) if r[5] is not None else None,
+                }
+                for r in rows
+            ]
+        except Exception:
+            return []
+        finally:
+            self._release(conn)
+
     def expire_pending_asks(self, owner_id: str = OWNER_ID) -> int:
         conn = self._conn()
         if not conn:

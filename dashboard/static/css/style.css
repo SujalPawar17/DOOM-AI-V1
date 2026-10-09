@@ -793,6 +793,10 @@ input, textarea { font-family: inherit; }
     background: var(--border-mid);
     flex-shrink: 0;
 }
+/* V14.11: Recent Activity tone -- reuses existing semantic tokens, no new colors */
+.hai-dot-ok { background: var(--green); }
+.hai-dot-warn { background: var(--amber); }
+.hai-dot-err { background: var(--red); }
 .hai-text { font-size: 0.8rem; color: var(--text-secondary); flex: 1; }
 .hai-time { font-size: 0.7rem; color: var(--text-muted); flex-shrink: 0; font-family: var(--font-mono); }
 .home-activity-empty { font-size: 0.8rem; color: var(--text-muted); font-style: italic; padding: 6px 0; }

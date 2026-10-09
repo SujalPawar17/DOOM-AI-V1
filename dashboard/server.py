@@ -403,6 +403,17 @@ async def get_work_context():
     body["reliable_project"] = reliable_project(ctx)
     return {"ok": True, "work_context": body}
 
+@app.get("/api/activity/recent")
+async def get_recent_activity(request: Request, limit: int = 10):
+    """V14.11: a read-only, deduplicated projection over existing canonical records (task history,
+    episodic memory, proactive approvals) -- see dashboard/recent_activity.py. Never a second source
+    of truth, never Current Work (core/v14/work_context.py is untouched by this route), and never
+    mutates anything. Session-gated by the standard boundary like every other /api/* route here."""
+    from dashboard.recent_activity import build_recent_activity
+    sess = session_of(request)
+    owner = str(sess.get("owner_id") or "")
+    return {"ok": True, **build_recent_activity(owner, limit=limit)}
+
 @app.get("/api/logs")
 async def get_command_logs(limit: int = 20):
     """Fetches command audit logs with latency benchmarks from Memory 2.0."""
