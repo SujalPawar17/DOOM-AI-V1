@@ -1326,6 +1326,15 @@ document.addEventListener("DOMContentLoaded", () => {
         };
 
         ws.onclose = () => {
+            // V14.10.1: a close-code-based "ASK locked" distinction was attempted here and verified,
+            // live, NOT to work -- the security boundary denies an unauthenticated socket before
+            // websocket.accept() (core/v14/http_boundary.py _deny()), which the WebSocket spec
+            // requires every browser to surface as a generic failed-handshake close (code 1006,
+            // wasClean=false) regardless of the server's intended code. event.code is therefore
+            // never actually 4401 in a real browser; checking it here would silently never fire.
+            // The real reason ("ASK locked") is already shown accurately elsewhere on this same
+            // telemetry strip (Identity chip, Current Work card, Model chip), all driven by real
+            // HTTP response status codes, which (unlike a WS handshake) ARE reliably exposed to JS.
             state.wsConnected = false;
             const wsDot = document.getElementById("ws-status-dot");
             const wsLabel = document.getElementById("ws-status-label");
@@ -2210,6 +2219,24 @@ document.addEventListener("DOMContentLoaded", () => {
     async function loadRoutedModels() {
         try {
             const res = await fetch("/api/agent/models");
+            if (res.status === 401 || res.status === 403) {
+                // V14.10.1: same distinction as loadWorkContext() -- a locked ASK session is not a
+                // routing-policy failure, so the chip must not say "UNAVAILABLE" for it.
+                const list = document.getElementById("agent-model-list");
+                if (list) {
+                    list.textContent = "";
+                    const locked = document.createElement("div");
+                    locked.className = "model-sub";
+                    locked.textContent = "Unlock ASK to see routed models.";
+                    list.appendChild(locked);
+                }
+                activeAgentModel = "auto";
+                const tmModelVal = document.getElementById("tm-model-val");
+                const tmModelChip = document.getElementById("tm-model");
+                if (tmModelVal) tmModelVal.textContent = "ASK LOCKED";
+                if (tmModelChip) tmModelChip.dataset.tone = "warn";
+                return;
+            }
             if (!res.ok) throw new Error("HTTP " + res.status);
             renderRoutedModels(await res.json());
         } catch (e) {
@@ -2898,6 +2925,14 @@ document.addEventListener("DOMContentLoaded", () => {
         if (!card || !badge || !body) return;
         try {
             const res = await fetch("/api/work_context");
+            if (res.status === 401 || res.status === 403) {
+                // V14.10.1: a locked ASK session is an expected, legitimate state -- not a service
+                // failure. Showing "unavailable" here would wrongly suggest something is broken.
+                card.dataset.state = "locked";
+                badge.textContent = "ASK locked";
+                body.textContent = "Unlock ASK to see your current work context.";
+                return;
+            }
             if (!res.ok) throw new Error("HTTP " + res.status);
             const data = await res.json();
             const wc = (data && data.work_context) || {};

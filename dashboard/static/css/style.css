@@ -677,6 +677,7 @@ input, textarea { font-family: inherit; }
 }
 .current-work-card[data-state="active"] .cw-badge { color: var(--green); border-color: rgba(0, 200, 120, 0.3); }
 .current-work-card[data-state="error"] .cw-badge { color: var(--red); border-color: rgba(229, 72, 77, 0.3); }
+.current-work-card[data-state="locked"] .cw-badge { color: var(--amber); border-color: rgba(227, 163, 59, 0.3); }
 .cw-body {
     font-size: 0.86rem;
     color: var(--text-secondary);
