@@ -167,6 +167,43 @@ class Task:
         }
 
 
+# V14.12: the ONLY safe, dashboard-facing projection of a Task/TaskStep. An explicit ALLOWLIST,
+# never a blocklist -- a field added to Task or TaskStep in the future is excluded by default
+# rather than leaked by default. Deliberately excludes pending_tool_call (contains operation_token,
+# the exact secret approve_task_action() validates via hmac.compare_digest), plan, checkpoint,
+# models_used, termination_reason, user_approval_required, and final_response_status: all internal
+# execution/approval state, never dashboard fields. Task.to_dict()/asdict() and TaskEngine's existing
+# get_active_task_dict()/get_history_dicts()/get_resumable_tasks()/get_task_by_id() are UNCHANGED --
+# other internal callers (approve_task_action, the legacy approval/resume path, existing tests) keep
+# receiving the full internal shape; only the dashboard-facing call sites in dashboard/server.py are
+# changed to pass their output through this projection before it reaches a response body.
+PUBLIC_TASK_FIELDS = (
+    "task_id", "goal", "status", "progress", "current_step",
+    "created_at", "start_time", "duration_ms", "result", "error", "tools_used",
+)
+PUBLIC_TASK_STEP_FIELDS = ("index", "description", "status")
+
+
+def task_step_to_public_dict(step_dict: Dict[str, Any]) -> Dict[str, Any]:
+    """`step_dict` is already a dict (from Task.to_dict()'s own TaskStep.to_dict() mapping) --
+    never a raw TaskStep object. Excludes tool_name/tool_args/tool_output/artifacts/retry_count/
+    verification_status/started_at/completed_at: the first three in particular can carry real user
+    content (file paths, file contents, command text) that a step's raw tool call touched."""
+    return {k: step_dict.get(k) for k in PUBLIC_TASK_STEP_FIELDS}
+
+
+def task_dict_to_public_dict(d: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Projects an already-serialized task dict (as returned by Task.to_dict()) down to the public
+    allowlist. Accepts the dict form (not a Task) so it composes directly with the existing
+    get_active_task_dict()/get_history_dicts()/get_resumable_tasks() return shapes without needing
+    a second serialization path."""
+    if not d:
+        return None
+    out = {k: d.get(k) for k in PUBLIC_TASK_FIELDS}
+    out["steps"] = [task_step_to_public_dict(s) for s in (d.get("steps") or [])]
+    return out
+
+
 class TaskEngine:
     """Central manager for active and historical autonomous tasks with checkpoint persistence."""
 

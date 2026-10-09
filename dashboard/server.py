@@ -1446,24 +1446,34 @@ async def list_tools():
 
 @app.get("/api/tasks")
 async def get_tasks():
-    """Fetches active task status and execution history for the Tasks UI."""
+    """Fetches active task status and execution history for the Tasks UI.
+
+    V14.12: both are passed through task_dict_to_public_dict() (core/task_engine.py) -- an explicit
+    allowlist, not the raw internal dict. A task in WAITING_FOR_APPROVAL carries a pending_tool_call
+    containing operation_token (the exact secret approve_task_action() validates); the raw dict
+    must never reach a dashboard response."""
+    from core.task_engine import task_dict_to_public_dict
     return {
-        "active_task": task_engine.get_active_task_dict(),
-        "history": task_engine.get_history_dicts(limit=15)
+        "active_task": task_dict_to_public_dict(task_engine.get_active_task_dict()),
+        "history": [task_dict_to_public_dict(t) for t in task_engine.get_history_dicts(limit=15)],
     }
 
 @app.get("/api/tasks/resumable")
 async def get_resumable_tasks():
-    """Returns list of tasks that are paused or failed and can be resumed from checkpoint."""
-    return {"resumable_tasks": task_engine.get_resumable_tasks()}
+    """Returns list of tasks that are paused or failed and can be resumed from checkpoint.
+    V14.12: safe-projected, same as /api/tasks -- see task_dict_to_public_dict()."""
+    from core.task_engine import task_dict_to_public_dict
+    return {"resumable_tasks": [task_dict_to_public_dict(t) for t in task_engine.get_resumable_tasks()]}
 
 @app.get("/api/tasks/{task_id}")
 async def get_task(task_id: str):
-    """Fetches detailed task state including steps, verification, and resume availability."""
+    """Fetches detailed task state including steps, verification, and resume availability.
+    V14.12: safe-projected, same as /api/tasks -- see task_dict_to_public_dict()."""
+    from core.task_engine import task_dict_to_public_dict
     task = task_engine.get_task_by_id(task_id)
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
-    return task.to_dict()
+    return task_dict_to_public_dict(task.to_dict())
 
 @app.post("/api/tasks/{task_id}/resume")
 async def resume_task(request: Request, task_id: str):
@@ -2137,6 +2147,7 @@ async def ide_chat(req: IDEChatRequest):
 
 @app.websocket("/ws/telemetry")
 async def websocket_telemetry_endpoint(websocket: WebSocket):
+    from core.task_engine import task_dict_to_public_dict
     await websocket.accept()
     connected_clients.append(websocket)
     try:
@@ -2155,7 +2166,10 @@ async def websocket_telemetry_endpoint(websocket: WebSocket):
                 "data": telemetry,
                 "sentinel_alert": alert,
                 "doom_state": state_machine.get_status_payload(),
-                "active_task": task_engine.get_active_task_dict()
+                # V14.12: safe-projected (task_dict_to_public_dict) -- this broadcasts every 1.5s to
+                # every connected session, so a raw active_task dict would repeatedly leak a live
+                # operation_token for the whole time a task stays in WAITING_FOR_APPROVAL.
+                "active_task": task_dict_to_public_dict(task_engine.get_active_task_dict())
             }
             await websocket.send_text(json.dumps(payload))
             await asyncio.sleep(1.5)
