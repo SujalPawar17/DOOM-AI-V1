@@ -1872,7 +1872,7 @@ document.addEventListener("DOMContentLoaded", () => {
             episodesFeedList.innerHTML = episodes.map(ep => `
                 <div class="memory-episode-item">
                     <span class="episode-time">${(ep.timestamp || ep.created_at || '').slice(11, 16) || 'recent'}</span>
-                    <span class="episode-text">${escapeHtml(ep.action || ep.episode_type || 'Action')} — ${escapeHtml(ep.result_summary || ep.context || '')}</span>
+                    <span class="episode-text">${escapeHtml(ep.goal || 'Action')} — ${escapeHtml(ep.outcome || '')}</span>
                 </div>
             `).join("");
         } catch (e) {
