@@ -646,6 +646,44 @@ input, textarea { font-family: inherit; }
 .atc-step.active { color: var(--text-primary); }
 .atc-step.failed { color: var(--red); }
 
+/* Current Work (V14.10): canonical Work Context panel, GET /api/work_context */
+.current-work-card {
+    width: 100%;
+    background: var(--bg-card);
+    border: 1px solid var(--border-mid);
+    border-radius: var(--radius-lg);
+    padding: var(--space-md) var(--space-lg);
+}
+.cw-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 4px;
+}
+.cw-label {
+    font-size: 0.68rem;
+    font-weight: 600;
+    letter-spacing: 1.5px;
+    color: var(--text-muted);
+    text-transform: uppercase;
+}
+.cw-badge {
+    font-size: 0.68rem;
+    font-family: var(--font-mono);
+    color: var(--text-muted);
+    padding: 2px 8px;
+    border-radius: 99px;
+    border: 1px solid var(--border-subtle);
+}
+.current-work-card[data-state="active"] .cw-badge { color: var(--green); border-color: rgba(0, 200, 120, 0.3); }
+.current-work-card[data-state="error"] .cw-badge { color: var(--red); border-color: rgba(229, 72, 77, 0.3); }
+.cw-body {
+    font-size: 0.86rem;
+    color: var(--text-secondary);
+    line-height: 1.5;
+}
+.current-work-card[data-state="idle"] .cw-body { color: var(--text-muted); font-style: italic; }
+
 /* Response Card */
 .response-card {
     width: 100%;
@@ -756,6 +794,7 @@ input, textarea { font-family: inherit; }
 }
 .hai-text { font-size: 0.8rem; color: var(--text-secondary); flex: 1; }
 .hai-time { font-size: 0.7rem; color: var(--text-muted); flex-shrink: 0; font-family: var(--font-mono); }
+.home-activity-empty { font-size: 0.8rem; color: var(--text-muted); font-style: italic; padding: 6px 0; }
 
 /* Health Pill */
 .health-pill {

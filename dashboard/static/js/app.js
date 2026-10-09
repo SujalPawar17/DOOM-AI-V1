@@ -1226,6 +1226,10 @@ document.addEventListener("DOMContentLoaded", () => {
         ws.onopen = () => {
             state.wsConnected = true;
             console.log("[DOOM HUD] WebSocket Connected to Telemetry Stream");
+            const wsDot = document.getElementById("ws-status-dot");
+            const wsLabel = document.getElementById("ws-status-label");
+            if (wsDot) wsDot.classList.remove("disconnected");
+            if (wsLabel) wsLabel.textContent = "Online";
         };
 
         ws.onmessage = (event) => {
@@ -1323,6 +1327,10 @@ document.addEventListener("DOMContentLoaded", () => {
 
         ws.onclose = () => {
             state.wsConnected = false;
+            const wsDot = document.getElementById("ws-status-dot");
+            const wsLabel = document.getElementById("ws-status-label");
+            if (wsDot) wsDot.classList.add("disconnected");
+            if (wsLabel) wsLabel.textContent = "Reconnecting…";
             setTimeout(initWebSocket, 3000);
         };
     }
@@ -2183,6 +2191,21 @@ document.addEventListener("DOMContentLoaded", () => {
             const cur = order.find(m => m.id === activeAgentModel) || order[0];
             label.textContent = (cur && cur.id !== "auto") ? cur.name.toUpperCase() : "AUTO";
         }
+        // V14.10: Home telemetry "MODEL" chip -- reuses this same /api/agent/models payload
+        // (no second fetch, no new source of truth); shows the real active provider or an
+        // honest "no eligible model" state, never a guessed/hardcoded name.
+        const tmModelVal = document.getElementById("tm-model-val");
+        const tmModelChip = document.getElementById("tm-model");
+        if (tmModelVal) {
+            const autoEntry = order.find(m => m.id === "auto");
+            if (autoEntry && autoEntry.active_provider && autoEntry.active_provider !== "fallback") {
+                tmModelVal.textContent = autoEntry.active_provider.toUpperCase() + (autoEntry.model ? " · " + autoEntry.model : "");
+                if (tmModelChip) tmModelChip.dataset.tone = "ok";
+            } else {
+                tmModelVal.textContent = "NO ELIGIBLE MODEL";
+                if (tmModelChip) tmModelChip.dataset.tone = "warn";
+            }
+        }
     }
     async function loadRoutedModels() {
         try {
@@ -2199,6 +2222,10 @@ document.addEventListener("DOMContentLoaded", () => {
                 list.appendChild(err);
             }
             activeAgentModel = "auto";
+            const tmModelVal = document.getElementById("tm-model-val");
+            const tmModelChip = document.getElementById("tm-model");
+            if (tmModelVal) tmModelVal.textContent = "UNAVAILABLE";
+            if (tmModelChip) tmModelChip.dataset.tone = "warn";
         }
     }
     document.addEventListener("click", ev => {
@@ -2596,7 +2623,7 @@ document.addEventListener("DOMContentLoaded", () => {
             refreshEpisodes();
             if (typeof loadMemoryProfile === "function") loadMemoryProfile();
         }
-        if (targetView === "home") updateGreeting();
+        if (targetView === "home") { updateGreeting(); loadWorkContext(); }
     }
     window.switchDOOMView = switchDOOMView;
 
@@ -2858,12 +2885,54 @@ document.addEventListener("DOMContentLoaded", () => {
     refreshFacts();
     loadToolsCatalogue();
     updateMusicUI();
+    loadWorkContext();
+
+    // V14.10: Current Work panel (Home) -- the canonical, evidence-sourced Work Context API
+    // (core/v14/work_context.py via GET /api/work_context, already used by request_triage's
+    // deterministic query answers). Never infers a project/task itself; only ever shows what the
+    // backend already verified (reliable_project: USER/IDE/GIT/DOOM_TASK), or an honest idle state.
+    async function loadWorkContext() {
+        const card = document.getElementById("home-current-work");
+        const badge = document.getElementById("cw-badge");
+        const body = document.getElementById("cw-body");
+        if (!card || !badge || !body) return;
+        try {
+            const res = await fetch("/api/work_context");
+            if (!res.ok) throw new Error("HTTP " + res.status);
+            const data = await res.json();
+            const wc = (data && data.work_context) || {};
+            const project = wc.reliable_project || null;
+            const task = (wc.current_task && wc.current_task.value) || null;
+            if (project || task) {
+                card.dataset.state = "active";
+                badge.textContent = "Active";
+                const title = project ? `Project: ${project}` : `Task: ${task}`;
+                const extra = [];
+                if (project && task && task !== project) extra.push(task);
+                if (wc.activity_type && wc.activity_type.value) extra.push(wc.activity_type.value);
+                if (wc.ide && wc.ide.value) extra.push(wc.ide.value);
+                if (wc.branch && wc.branch.value) extra.push("branch " + wc.branch.value);
+                if (wc.current_file && wc.current_file.value) extra.push(wc.current_file.value);
+                body.textContent = extra.length ? `${title} — ${extra.join(" · ")}` : title;
+            } else {
+                card.dataset.state = "idle";
+                badge.textContent = "No active context";
+                body.textContent = "No active project or task detected right now.";
+            }
+        } catch (e) {
+            card.dataset.state = "error";
+            badge.textContent = "Unavailable";
+            body.textContent = "Current work context is unavailable right now.";
+        }
+    }
 
     // Home activity feed update on command completion
     const origExecuteGoalRef = window._origExecuteGoal;
     function addHomeActivity(text) {
         const feed = document.getElementById("home-recent-activity");
         if (!feed) return;
+        const emptyState = document.getElementById("home-activity-empty");
+        if (emptyState) emptyState.remove();
         const item = document.createElement("div");
         item.className = "home-activity-item";
         const now = new Date().toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'});

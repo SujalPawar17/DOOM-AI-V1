@@ -114,6 +114,7 @@
             <span class="tm-chip" id="tm-voice" data-tone="ok"><span class="tm-led" aria-hidden="true"></span><span class="tm-key">VOICE OUT</span><span class="tm-val" id="tm-voice-val">ON</span></span>
             <span class="tm-chip" id="tm-listen" data-tone="ok"><span class="tm-led" aria-hidden="true"></span><span class="tm-key">MIC IN</span><span class="tm-val" id="tm-listen-val">ON</span></span>
             <span class="tm-chip" id="tm-identity" data-tone="warn"><span class="tm-led" aria-hidden="true"></span><span class="tm-key">IDENTITY</span><span class="tm-val" id="tm-identity-val">ASK LOCKED</span></span>
+            <span class="tm-chip" id="tm-model" data-tone="ok"><span class="tm-led" aria-hidden="true"></span><span class="tm-key">MODEL</span><span class="tm-val" id="tm-model-val">—</span></span>
             <span class="tm-spacer" aria-hidden="true"></span>
             <span class="tm-chip tm-chip-quiet" id="tm-health"><span class="tm-key">SYS</span><span class="tm-val" id="tm-health-val">--</span></span>
         </div>
@@ -134,6 +135,17 @@
                         <div class="greeting-eyebrow" aria-hidden="true"><span class="ge-rule"></span>COMMAND INTERFACE<span class="ge-rule"></span></div>
                         <h2 class="greeting-title" id="home-greeting-text">Good afternoon, Boss.</h2>
                         <p class="greeting-sub" id="home-sub-greeting">DOOM Personal AI OS — Standing by</p>
+                    </div>
+
+                    <!-- Current Work (V14.10): canonical Work Context, GET /api/work_context. Never shows
+                         a project/task that isn't backed by real evidence -- an idle/unknown state is shown
+                         instead of a guess. -->
+                    <div class="current-work-card" id="home-current-work" data-state="loading">
+                        <div class="cw-header">
+                            <span class="cw-label">Current Work</span>
+                            <span class="cw-badge" id="cw-badge">Checking…</span>
+                        </div>
+                        <div class="cw-body" id="cw-body">Checking current project and task…</div>
                     </div>
 
                     <!-- Orb -->
@@ -308,11 +320,7 @@
                     <div class="home-activity-section">
                         <div class="section-label">Recent Activity</div>
                         <div class="home-activity-feed" id="home-recent-activity">
-                            <div class="home-activity-item">
-                                <span class="hai-dot"></span>
-                                <span class="hai-text">System initialized and connected</span>
-                                <span class="hai-time">Just now</span>
-                            </div>
+                            <div class="home-activity-empty" id="home-activity-empty">No recent activity yet. Commands you run will appear here.</div>
                         </div>
                     </div>
 

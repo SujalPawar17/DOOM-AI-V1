@@ -389,10 +389,19 @@ async def get_work_context():
     """V14.9: the canonical current-work snapshot (read-only; never a fake project dashboard).
     Pulls fresh IDE/git evidence on demand, then returns whatever is actually known -- unset fields
     stay null rather than being guessed. Session-gated by the standard boundary; carries no secrets
-    (workspace/file names only, no file contents, no credentials)."""
-    from core.v14.work_context import get_work_context_store, refresh_from_ide
+    (workspace/file names only, no file contents, no credentials).
+
+    V14.10: adds `reliable_project` alongside the existing raw fields -- the same filter
+    core/v14/request_triage.py's deterministic query answers already use (reliable_project():
+    USER/IDE/GIT/DOOM_TASK only, never MEMORY/INFERENCE), so a Home-view "Current Work" panel can
+    show a project name without re-implementing that reliability check itself. The raw `project`
+    field is unchanged (still present, still unfiltered) for any existing consumer of the full shape."""
+    from core.v14.work_context import get_work_context_store, refresh_from_ide, reliable_project
     refresh_from_ide()
-    return {"ok": True, "work_context": get_work_context_store().snapshot().as_dict()}
+    ctx = get_work_context_store().snapshot()
+    body = ctx.as_dict()
+    body["reliable_project"] = reliable_project(ctx)
+    return {"ok": True, "work_context": body}
 
 @app.get("/api/logs")
 async def get_command_logs(limit: int = 20):
