@@ -25,7 +25,7 @@ from database.postgres_db import postgres_manager
 from core.orchestrator import doom_core
 from core.model_router import model_router
 from core.state_machine import state_machine, DoomState
-from core.task_engine import task_engine
+from core.task_engine import task_engine, TaskStatus
 from core.tool_registry import tool_registry
 from memory import user_profile
 from tools import ALL_TOOLS
@@ -1508,26 +1508,32 @@ async def resume_task(request: Request, task_id: str):
         task = task_engine.resume_task(task_id)
     if not task:
         raise HTTPException(status_code=404, detail="Task not found or cannot be resumed")
-    
+
+    # V14.x: report the task's REAL status, not a hardcoded claim. task_engine.resume_task() is a
+    # no-op when the task is already WAITING_FOR_APPROVAL (see its own docstring) -- a resume call
+    # on such a task must say so honestly, not claim "RUNNING" regardless of outcome.
+    real_status = task.status.value
+
     # Broadcast resume event
     for client in connected_clients:
         try:
             asyncio.create_task(client.send_text(json.dumps({
                 "type": "task_state",
                 "task_id": task_id,
-                "status": "RUNNING",
+                "status": real_status,
                 "current_step": task.current_step,
                 "resumed": True,
                 "timestamp": time.strftime("%H:%M:%S")
             })))
         except Exception:
             pass
-    
+
     return {
         "task_id": task_id,
-        "status": "RUNNING",
+        "status": real_status,
         "resumed_from_step": task.current_step,
-        "message": f"Task resumed from step: {task.current_step}"
+        "message": f"Task resumed from step: {task.current_step}" if real_status != "WAITING_FOR_APPROVAL"
+                   else "This task is already waiting for your approval; it was not changed."
     }
 
 @app.post("/api/tasks/{task_id}/approve")
@@ -1545,6 +1551,81 @@ async def approve_task_action(request: Request, task_id: str, payload: Optional[
     if not success:
         raise HTTPException(status_code=400, detail=msg)
     return {"status": "APPROVED", "task_id": task_id, "message": msg}
+
+
+def _legacy_pending_summary(tool_name: str, args: Dict[str, Any]) -> str:
+    """V14.x: minimize BEFORE redacting -- a fixed, minimal, human-meaningful description per
+    known tool, never a preview of raw args. This is deliberately NOT "serialize args then run
+    exclude_sensitive_text() over the blob": that would still expose whatever the keyword/pattern
+    gate fails to catch (it is proximity-based, not a value-shape secret detector -- see
+    orchestration/conversation/context.py). An unanticipated future HIGH/CRITICAL tool gets only
+    its name, never an attempted argument summary at all."""
+    args = args if isinstance(args, dict) else {}
+    if tool_name == "database_query":
+        q = str(args.get("query") or "")
+        return f"Run a read-only database query ({len(q)} characters)"
+    if tool_name == "lockdown":
+        return "Lock the workstation"
+    from orchestration.conversation.context import exclude_sensitive_text
+    safe_name = str(tool_name or "")[:64]
+    if exclude_sensitive_text(safe_name):
+        safe_name = "[REDACTED]"
+    return f"Run '{safe_name}'"
+
+
+@app.get("/api/tasks/{task_id}/pending_approval")
+async def get_pending_approval(task_id: str):
+    """V14.x: a safe, read-only preview of what System A (the legacy per-tool HIGH/CRITICAL-risk
+    approval gate) is waiting on for this task -- never the operation_token, never raw tool
+    arguments. See _legacy_pending_summary(). Returns {"pending": null} when there is nothing
+    waiting, never fabricated content."""
+    task = task_engine.get_task_by_id(task_id)
+    if not task or task.status != TaskStatus.WAITING_FOR_APPROVAL or not task.pending_tool_call:
+        return {"ok": True, "pending": None}
+    ptc = task.pending_tool_call
+    requested_at = ptc.get("timestamp")
+    return {"ok": True, "pending": {
+        "tool_name": str(ptc.get("name") or ""),
+        "summary": _legacy_pending_summary(str(ptc.get("name") or ""), ptc.get("args") or {}),
+        "requested_at": requested_at,
+        "expires_at": (float(requested_at) + 600.0) if requested_at else None,
+    }}
+
+
+@app.post("/api/tasks/{task_id}/approve_pending")
+async def approve_pending_task_action(request: Request, task_id: str):
+    """V14.x: server-mediated approval for System A. The browser never supplies or receives
+    operation_token/pending_tool_call/raw args -- the server reads the real token from the CURRENT
+    live Task object itself and hands it to the existing, unmodified, authoritative
+    task_engine.approve_task_action() (the same function the legacy token-echo route already
+    uses). Because the token is always read fresh from whatever is currently pending, this route
+    cannot be made to approve "altered operation details" -- there is no field in the request body
+    the server trusts for what gets approved; it always approves exactly the current pending op,
+    if any, and exactly for the authenticated owner/session.
+
+    Manual continuation only (Design A, owner-authorized): a successful approval unblocks the
+    task's STATE; it does not itself re-invoke execution (see V14 approval-recovery design --
+    CognitiveState is never persisted, so safe automatic resumption is not possible without
+    re-planning or unbounded background execution). The response says so honestly and gives the
+    owner the exact original goal text to resubmit -- it never claims "executing" or "completed"."""
+    sess = session_of(request)
+    task = task_engine.get_task_by_id(task_id)
+    if not task or task.status != TaskStatus.WAITING_FOR_APPROVAL or not task.pending_tool_call:
+        raise HTTPException(status_code=404, detail="No pending approval for this task")
+    token = task.pending_tool_call.get("operation_token")
+    success, msg = task_engine.approve_task_action(
+        task_id, operation_token=token,
+        approver_owner=str(sess.get("owner_id") or ""), approver_session=str(sess.get("session_id_hash") or ""))
+    security_audit.record("LEGACY_APPROVAL", "ALLOW" if success else "DENY", "OK" if success else "REFUSED",
+                          task=task_id, owner=sess.get("owner_id"))
+    if not success:
+        raise HTTPException(status_code=400, detail=msg)
+    return {
+        "ok": True, "status": "APPROVED", "task_id": task_id,
+        "message": f"Approved. This only clears the authorization -- it has not been run. Repeat your original request to continue: \"{task.goal}\"",
+        "goal": task.goal,
+    }
+
 
 @app.post("/api/tasks/{task_id}/cancel")
 async def cancel_task(task_id: str, payload: Optional[Dict[str, Any]] = None):

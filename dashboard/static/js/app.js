@@ -2719,25 +2719,48 @@ document.addEventListener("DOMContentLoaded", () => {
 
             if (data.active_task && container) {
                 const t = data.active_task;
-                container.innerHTML = `
-                    <div class="task-card-v3" style="border-color: var(--neon-cyan);">
-                        <div style="display:flex; justify-content:space-between; align-items:center;">
-                            <span class="active-task-tag">◉ RUNNING // ${t.task_id}</span>
-                            <span class="active-task-pct">${t.progress}%</span>
+                if (t.status === "WAITING_FOR_APPROVAL") {
+                    // V14.x: System A's legacy per-tool HIGH/CRITICAL-risk approval gate -- this
+                    // task cannot progress on its own; the owner must approve or reject it here.
+                    // The browser never sees operation_token/pending_tool_call/raw args -- only
+                    // the safe summary from GET /api/tasks/{id}/pending_approval.
+                    container.innerHTML = `
+                        <div class="task-card-v3" style="border-color: var(--yellow, #e5b800);">
+                            <div style="display:flex; justify-content:space-between; align-items:center;">
+                                <span class="active-task-tag">⚠ WAITING FOR YOUR APPROVAL // ${escapeHtml(t.task_id)}</span>
+                            </div>
+                            <h3 style="color:#ffffff; font-size:1.1rem; margin:0.4rem 0;">${escapeHtml(t.goal)}</h3>
+                            <div id="pending-approval-detail-${escapeHtml(t.task_id)}" style="font-size:0.85rem; color:var(--text-secondary); margin:0.5rem 0;">Loading approval details…</div>
+                            <div style="display:flex; gap:0.5rem; margin-top:0.5rem;">
+                                <button class="approve-pending-btn" data-task-id="${escapeHtml(t.task_id)}" style="padding:6px 14px; border-radius:4px; background:var(--green); color:#000; border:none; cursor:pointer;">Approve</button>
+                                <button class="reject-pending-btn" data-task-id="${escapeHtml(t.task_id)}" style="padding:6px 14px; border-radius:4px; background:var(--red); color:#fff; border:none; cursor:pointer;">Reject (cancels task)</button>
+                            </div>
+                            <div class="pending-approval-message" style="font-size:0.8rem; color:var(--text-muted); margin-top:0.5rem;"></div>
                         </div>
-                        <h3 style="color:#ffffff; font-size:1.1rem; margin:0.4rem 0;">${t.goal}</h3>
-                        <div class="task-progress-bar-wrap">
-                            <div class="task-progress-fill" style="width: ${t.progress}%;"></div>
+                    `;
+                    loadPendingApprovalDetail(t.task_id);
+                    wirePendingApprovalButtons(container);
+                } else {
+                    container.innerHTML = `
+                        <div class="task-card-v3" style="border-color: var(--neon-cyan);">
+                            <div style="display:flex; justify-content:space-between; align-items:center;">
+                                <span class="active-task-tag">◉ RUNNING // ${t.task_id}</span>
+                                <span class="active-task-pct">${t.progress}%</span>
+                            </div>
+                            <h3 style="color:#ffffff; font-size:1.1rem; margin:0.4rem 0;">${t.goal}</h3>
+                            <div class="task-progress-bar-wrap">
+                                <div class="task-progress-fill" style="width: ${t.progress}%;"></div>
+                            </div>
+                            <div style="font-size:0.8rem; color:var(--text-secondary); margin-bottom:0.6rem;">Current: <strong>${t.current_step}</strong></div>
+                            <ul class="task-steps-checklist">
+                                ${(t.steps || []).map(s => {
+                                    const icon = s.status === 'completed' ? '✓' : (s.status === 'active' ? '◉' : '○');
+                                    return `<li class="task-step-item ${s.status}"><span>${icon}</span> <span>${s.description}</span></li>`;
+                                }).join("")}
+                            </ul>
                         </div>
-                        <div style="font-size:0.8rem; color:var(--text-secondary); margin-bottom:0.6rem;">Current: <strong>${t.current_step}</strong></div>
-                        <ul class="task-steps-checklist">
-                            ${(t.steps || []).map(s => {
-                                const icon = s.status === 'completed' ? '✓' : (s.status === 'active' ? '◉' : '○');
-                                return `<li class="task-step-item ${s.status}"><span>${icon}</span> <span>${s.description}</span></li>`;
-                            }).join("")}
-                        </ul>
-                    </div>
-                `;
+                    `;
+                }
             } else if (container) {
                 container.innerHTML = `<div class="task-card-v3"><span style="color:var(--text-muted); font-size:0.85rem;">No active task running. Initiate a goal from Home or Chat to watch the execution loop.</span></div>`;
             }
@@ -2764,6 +2787,65 @@ document.addEventListener("DOMContentLoaded", () => {
         } catch (e) {
             console.error("Tasks fetch error:", e);
         }
+    }
+
+    // V14.x: System A approval recovery -- server-mediated, token-free. The approve/reject
+    // buttons never see or send operation_token/pending_tool_call/raw args; approval acceptance
+    // is reported separately from execution (Design A: the owner must repeat the original
+    // request to continue -- see approve_pending's response "message").
+    async function loadPendingApprovalDetail(taskId) {
+        try {
+            const res = await fetch(`/api/tasks/${taskId}/pending_approval`);
+            if (!res.ok) return;
+            const data = await res.json();
+            const el = document.getElementById(`pending-approval-detail-${taskId}`);
+            if (!el) return;
+            el.textContent = data.pending ? `DOOM wants to: ${data.pending.summary}` : "No pending approval found for this task.";
+        } catch (e) {
+            console.error("Pending approval fetch error:", e);
+        }
+    }
+
+    function wirePendingApprovalButtons(container) {
+        container.querySelectorAll(".approve-pending-btn").forEach(btn => {
+            btn.addEventListener("click", async () => {
+                const taskId = btn.dataset.taskId;
+                btn.disabled = true;
+                const msgEl = container.querySelector(".pending-approval-message");
+                try {
+                    const res = await fetch(`/api/tasks/${taskId}/approve_pending`, {
+                        method: "POST", headers: { "Content-Type": "application/json" }, body: "{}"
+                    });
+                    const data = await res.json().catch(() => ({}));
+                    if (msgEl) {
+                        msgEl.textContent = (res.ok && data.ok)
+                            ? (data.message || "Approved. This only clears the authorization -- it has not been run. Repeat your original request to continue.")
+                            : `Could not approve: ${data.detail || "unknown error"}`;
+                    }
+                } catch (e) {
+                    console.error("Approve-pending error:", e);
+                    if (msgEl) msgEl.textContent = "Could not reach the server to approve this action.";
+                }
+                btn.disabled = false;
+                loadTasksView();
+            });
+        });
+        container.querySelectorAll(".reject-pending-btn").forEach(btn => {
+            btn.addEventListener("click", async () => {
+                const taskId = btn.dataset.taskId;
+                btn.disabled = true;
+                try {
+                    await fetch(`/api/tasks/${taskId}/cancel`, {
+                        method: "POST", headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({ reason: "Rejected by owner" })
+                    });
+                } catch (e) {
+                    console.error("Reject (cancel) error:", e);
+                }
+                btn.disabled = false;
+                loadTasksView();
+            });
+        });
     }
 
     async function loadSystemView() {

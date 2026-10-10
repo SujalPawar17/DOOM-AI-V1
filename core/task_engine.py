@@ -10,6 +10,7 @@ import time
 import uuid
 import json
 import os
+import threading
 from typing import List, Dict, Any, Optional, Callable, Tuple
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -214,6 +215,33 @@ class TaskEngine:
         self._checkpoint_dir = os.path.join(os.path.expanduser("~"), ".doom", "checkpoints")
         os.makedirs(self._checkpoint_dir, exist_ok=True)
         self._state_broadcaster: Optional[Callable[[Dict[str, Any]], None]] = None
+        # V14.x: engine-global lock serializing every read-then-mutate touching pending_tool_call
+        # or a WAITING_FOR_APPROVAL transition (require_user_approval/approve_task_action/
+        # cancel_task/resume_task). One lock, not per-task, because this engine holds exactly one
+        # _active_task slot -- there is no legitimate concurrency across tasks to preserve, and a
+        # single lock makes deadlock structurally impossible (no acquisition ordering to get
+        # wrong). Never held across PostgreSQL/file I/O or broadcast calls -- only in-memory field
+        # reads/writes happen inside it.
+        self._approval_lock = threading.Lock()
+        # V14.x: checkpoint-correctness fix. create_task() can reassign self._active_task to a
+        # brand-new Task on another thread between a transition finishing and its checkpoint being
+        # written -- _save_checkpoint() must therefore never implicitly trust self._active_task.
+        # Separately, two checkpoint writes for the SAME task can be in flight concurrently (e.g.
+        # an approval and a near-simultaneous cancellation); _checkpoint_seq_counter hands out a
+        # strictly increasing number per checkpoint ATTEMPT, captured at snapshot time (inside
+        # _approval_lock for the four approval methods, so it reflects true mutation order even
+        # though the write itself happens later, unlocked). _checkpoint_latest_seq tracks the
+        # highest seq actually accepted per task_id so a write with a lower seq -- a stale
+        # snapshot that lost the race to reach disk/DB first -- is skipped rather than overwriting
+        # newer data with older, regardless of which write physically executes first.
+        # _checkpoint_seq_lock only ever guards the trivial counter increment; _checkpoint_write_lock
+        # guards the compare-and-skip plus the actual I/O. Neither ever acquires _approval_lock, so
+        # _approval_lock -> _checkpoint_seq_lock is the only nesting order used anywhere, and it
+        # cannot deadlock.
+        self._checkpoint_seq_lock = threading.Lock()
+        self._checkpoint_write_lock = threading.Lock()
+        self._checkpoint_seq_counter = 0
+        self._checkpoint_latest_seq: Dict[str, int] = {}
 
     def set_state_broadcaster(self, broadcaster: Callable[[Dict[str, Any]], None]) -> None:
         """Registers a callback for broadcasting task state changes to WebSocket clients."""
@@ -443,20 +471,22 @@ class TaskEngine:
 
     def require_user_approval(self, tool_name: str, tool_args: Dict[str, Any], operation_id: Optional[str] = None) -> str:
         """Pauses task execution until user authorizes a high-risk tool. Returns operation token."""
-        if not self._active_task:
-            return ""
-        self._active_task.status = TaskStatus.WAITING_FOR_APPROVAL
-        self._active_task.user_approval_required = True
+        with self._approval_lock:
+            if not self._active_task:
+                return ""
+            self._active_task.status = TaskStatus.WAITING_FOR_APPROVAL
+            self._active_task.user_approval_required = True
+            pending, op_token = self._new_pending_approval(tool_name, tool_args, operation_id)
+            self._active_task.pending_tool_call = pending
+            task_id, checkpoint, seq = self._snapshot_checkpoint_locked(self._active_task)
 
-        pending, op_token = self._new_pending_approval(tool_name, tool_args, operation_id)
-        self._active_task.pending_tool_call = pending
         state_machine.transition_to(
             DoomState.WAITING_FOR_APPROVAL,
             f"Authorization required: {tool_name}",
-            task_id=self._active_task.task_id
+            task_id=task_id
         )
-        self._save_checkpoint()
-        _emit_task_status_safe(self._active_task.task_id, TaskStatus.WAITING_FOR_APPROVAL.value)
+        self._write_checkpoint(task_id, checkpoint, seq)
+        _emit_task_status_safe(task_id, TaskStatus.WAITING_FOR_APPROVAL.value)
         return op_token
 
     def approve_task_action(self, task_id: str, operation_token: Optional[str] = None, *,
@@ -470,42 +500,45 @@ class TaskEngine:
         i.e. the configured owner) and, when the request was made from a session, the
         approval must come from that same session.
         """
-        task = self._active_task if (self._active_task and self._active_task.task_id == task_id) else self.get_task_by_id(task_id)
-        if not task:
-            return False, "Task not found"
-        if task.status != TaskStatus.WAITING_FOR_APPROVAL:
-            return False, f"Task is not waiting for approval (current status: {task.status.value})"
-        if not task.pending_tool_call:
-            return False, "No pending action awaiting approval"
+        with self._approval_lock:
+            task = self._active_task if (self._active_task and self._active_task.task_id == task_id) else self.get_task_by_id(task_id)
+            if not task:
+                return False, "Task not found"
+            if task.status != TaskStatus.WAITING_FOR_APPROVAL:
+                return False, f"Task is not waiting for approval (current status: {task.status.value})"
+            if not task.pending_tool_call:
+                return False, "No pending action awaiting approval"
 
-        # Check for stale approval (older than 10 minutes)
-        req_time = task.pending_tool_call.get("timestamp", 0)
-        if req_time and (time.time() - req_time > 600.0):
-            return False, "Approval has expired (stale > 10m)"
+            # Check for stale approval (older than 10 minutes)
+            req_time = task.pending_tool_call.get("timestamp", 0)
+            if req_time and (time.time() - req_time > 600.0):
+                return False, "Approval has expired (stale > 10m)"
 
-        # V14.1: operation token is mandatory and must match (constant-time)
-        import hmac
-        expected_token = str(task.pending_tool_call.get("operation_token") or "")
-        if not operation_token or not expected_token:
-            return False, "Approval token required"
-        if not hmac.compare_digest(str(operation_token).encode(), expected_token.encode()):
-            return False, "Approval token mismatch: underlying action or arguments changed"
+            # V14.1: operation token is mandatory and must match (constant-time)
+            import hmac
+            expected_token = str(task.pending_tool_call.get("operation_token") or "")
+            if not operation_token or not expected_token:
+                return False, "Approval token required"
+            if not hmac.compare_digest(str(operation_token).encode(), expected_token.encode()):
+                return False, "Approval token mismatch: underlying action or arguments changed"
 
-        # V14.1: owner + session binding
-        from proactive.config import OWNER_ID
-        owner = OWNER_ID if approver_owner is None else str(approver_owner)
-        required_owner = str(task.pending_tool_call.get("requester_owner") or OWNER_ID)
-        if not owner or owner != required_owner:
-            return False, "Approver is not the task owner"
-        required_session = str(task.pending_tool_call.get("requester_session") or "")
-        if required_session and str(approver_session or "") != required_session:
-            return False, "Approval must come from the requesting session"
+            # V14.1: owner + session binding
+            from proactive.config import OWNER_ID
+            owner = OWNER_ID if approver_owner is None else str(approver_owner)
+            required_owner = str(task.pending_tool_call.get("requester_owner") or OWNER_ID)
+            if not owner or owner != required_owner:
+                return False, "Approver is not the task owner"
+            required_session = str(task.pending_tool_call.get("requester_session") or "")
+            if required_session and str(approver_session or "") != required_session:
+                return False, "Approval must come from the requesting session"
 
-        task.user_approval_required = False
-        task.pending_tool_call = None
-        task.status = TaskStatus.RUNNING
+            task.user_approval_required = False
+            task.pending_tool_call = None
+            task.status = TaskStatus.RUNNING
+            cp_task_id, checkpoint, seq = self._snapshot_checkpoint_locked(task)
+
         state_machine.transition_to(DoomState.EXECUTING, "Action approved by Boss.", task_id=task_id)
-        self._save_checkpoint()
+        self._write_checkpoint(cp_task_id, checkpoint, seq)
         return True, "Approved"
 
     def cancel_task(self, task_id: str, reason: str = "User cancellation") -> Optional[Task]:
@@ -513,27 +546,35 @@ class TaskEngine:
         Transitions task to CANCELLING -> CANCELLED.
         Drains active execution and reconciles state.
         """
-        task = self._active_task if (self._active_task and self._active_task.task_id == task_id) else self.get_task_by_id(task_id)
-        if not task:
-            return None
+        with self._approval_lock:
+            task = self._active_task if (self._active_task and self._active_task.task_id == task_id) else self.get_task_by_id(task_id)
+            if not task:
+                return None
+
+            task.status = TaskStatus.CANCELLING
+            for s in task.steps:
+                if s.status in (StepStatus.PENDING, StepStatus.RUNNING, StepStatus.BLOCKED):
+                    s.status = StepStatus.FAILED
+                    s.error = f"Cancelled: {reason}"
+
+            task.status = TaskStatus.CANCELLED
+            task.final_response_status = FinalResponseStatus.CANCELLED
+            task.termination_reason = reason
+            task.error = reason
+            task.resume_available = False
+            # V14.x: a pending approval can never outlive the task it belonged to -- clearing it
+            # here (not just gating on status elsewhere) makes "pending_tool_call is non-null iff
+            # status == WAITING_FOR_APPROVAL" a true invariant, and closes the race where an
+            # approve_task_action() call that read the old state just before this cancellation
+            # would otherwise find a stale-but-still-present token.
+            task.pending_tool_call = None
+            task.user_approval_required = False
+            task.updated_at = time.strftime("%H:%M:%S")
+            cp_task_id, checkpoint, seq = self._snapshot_checkpoint_locked(task)
 
         state_machine.transition_to(DoomState.CANCELLING, f"Cancelling task: {reason}", task_id=task_id)
-        task.status = TaskStatus.CANCELLING
         self._broadcast_task_state("TASK_CANCELLING", reason=reason)
-
-        for s in task.steps:
-            if s.status in (StepStatus.PENDING, StepStatus.RUNNING, StepStatus.BLOCKED):
-                s.status = StepStatus.FAILED
-                s.error = f"Cancelled: {reason}"
-
-        task.status = TaskStatus.CANCELLED
-        task.final_response_status = FinalResponseStatus.CANCELLED
-        task.termination_reason = reason
-        task.error = reason
-        task.resume_available = False
-        task.updated_at = time.strftime("%H:%M:%S")
-
-        self._save_checkpoint()
+        self._write_checkpoint(cp_task_id, checkpoint, seq)
         state_machine.transition_to(DoomState.CANCELLED, f"Task cancelled: {reason}", task_id=task_id)
         self._broadcast_task_state("TASK_CANCELLED", reason=reason)
 
@@ -545,64 +586,83 @@ class TaskEngine:
 
     def resume_task(self, task_id: str) -> Optional[Task]:
         """Resumes a paused/failed task from checkpoint."""
-        # Find task in history
-        target_task = None
-        for t in self._task_history:
-            if t.task_id == task_id:
-                target_task = t
-                break
-        
-        if not target_task:
-            # Try loading from checkpoint file
-            target_task = self._load_checkpoint(task_id)
+        with self._approval_lock:
+            # Find task in history
+            target_task = None
+            for t in self._task_history:
+                if t.task_id == task_id:
+                    target_task = t
+                    break
+
             if not target_task:
-                return None
-        
-        # Restore as active task
-        self._active_task = target_task
-        self._active_task.status = TaskStatus.RUNNING
-        self._active_task.resume_available = False
-        self._active_task.updated_at = time.strftime("%H:%M:%S")
-        
-        # Find first incomplete step
-        next_step = None
-        for s in self._active_task.steps:
-            if s.status in (StepStatus.PENDING, StepStatus.RUNNING, StepStatus.BLOCKED):
-                next_step = s
-                break
-        
-        if next_step:
-            # V3.3 Security: Check if next action requires approval before resuming
-            if next_step.tool_name:
+                # Try loading from checkpoint file
+                target_task = self._load_checkpoint(task_id)
+                if not target_task:
+                    return None
+
+            # Restore as active task
+            self._active_task = target_task
+
+            if target_task.status == TaskStatus.WAITING_FOR_APPROVAL:
+                # V14.x: a repeated/raced resume call on a task that is ALREADY waiting for
+                # approval must never regenerate the pending approval -- _new_pending_approval()
+                # mints a brand-new token every time, which would silently invalidate whatever
+                # the owner is in the middle of approving with the OLD token. No-op: hand back
+                # the task completely unchanged; no new checkpoint/broadcast, since nothing moved.
+                return target_task
+
+            self._active_task.status = TaskStatus.RUNNING
+            self._active_task.resume_available = False
+            self._active_task.updated_at = time.strftime("%H:%M:%S")
+
+            # Find first incomplete step
+            next_step = None
+            for s in self._active_task.steps:
+                if s.status in (StepStatus.PENDING, StepStatus.RUNNING, StepStatus.BLOCKED):
+                    next_step = s
+                    break
+
+            needs_approval = False
+            if next_step and next_step.tool_name:
+                # V3.3 Security: Check if next action requires approval before resuming
                 from tools.base import RiskLevel
                 from core.tool_registry import tool_registry
                 tool_obj = tool_registry.get_tool(next_step.tool_name)
                 if tool_obj and tool_obj.get_effective_risk() in (RiskLevel.HIGH, RiskLevel.CRITICAL):
-                    # Re-require approval even on resume
+                    needs_approval = True
                     next_step.status = StepStatus.BLOCKED
                     self._active_task.status = TaskStatus.WAITING_FOR_APPROVAL
                     self._active_task.user_approval_required = True
                     # V14.4 (D4): a resumed approval is a real approval: token, requester binding, timestamp.
                     self._active_task.pending_tool_call, _op_token = self._new_pending_approval(
                         next_step.tool_name, next_step.tool_args or {})
-                    state_machine.transition_to(
-                        DoomState.WAITING_FOR_APPROVAL,
-                        f"Resumed: Authorization required for {next_step.tool_name}",
-                        task_id=task_id
-                    )
-                    self._save_checkpoint()
-                    self._broadcast_task_state("TASK_RESUMED_APPROVAL_REQUIRED", tool_name=next_step.tool_name)
-                    return self._active_task
-            
-            next_step.status = StepStatus.RUNNING
-            next_step.started_at = time.strftime("%H:%M:%S")
-            self._active_task.current_step = next_step.description
+
+            if not needs_approval and next_step:
+                next_step.status = StepStatus.RUNNING
+                next_step.started_at = time.strftime("%H:%M:%S")
+                self._active_task.current_step = next_step.description
+
+            cp_task_id, checkpoint, seq = self._snapshot_checkpoint_locked(self._active_task)
+
+        # -- outside the lock: I/O, broadcasting, state_machine mirror. Same branches, same
+        # messages/kwargs, same relative ordering as before this change -- only the in-memory
+        # decision above is now atomic. --
+        if needs_approval:
+            state_machine.transition_to(
+                DoomState.WAITING_FOR_APPROVAL,
+                f"Resumed: Authorization required for {next_step.tool_name}",
+                task_id=task_id
+            )
+            self._write_checkpoint(cp_task_id, checkpoint, seq)
+            self._broadcast_task_state("TASK_RESUMED_APPROVAL_REQUIRED", tool_name=next_step.tool_name)
+            return self._active_task
+
+        if next_step:
             state_machine.transition_to(DoomState.EXECUTING, f"Resumed: {next_step.description}", task_id=task_id)
         else:
-            # All steps done - verify and complete
             state_machine.transition_to(DoomState.VERIFYING, "Resumed: verifying results", task_id=task_id)
-        
-        self._save_checkpoint()
+
+        self._write_checkpoint(cp_task_id, checkpoint, seq)
         self._broadcast_task_state("TASK_RESUMED", resumed_from_step=next_step.description if next_step else "verification")
         return self._active_task
 
@@ -613,28 +673,63 @@ class TaskEngine:
         completed = sum(1 for s in self._active_task.steps if s.status in (StepStatus.SUCCEEDED, StepStatus.SKIPPED))
         self._active_task.progress = int((completed / total) * 100) if total > 0 else 0
 
-    def _save_checkpoint(self) -> None:
-        """Persists checkpoint to PostgreSQL and local file."""
-        if not self._active_task:
+    def _next_checkpoint_seq(self) -> int:
+        """A strictly increasing number per checkpoint attempt, engine-wide (not per-task --
+        a single monotonic source trivially totally-orders every checkpoint attempt across every
+        task, and there is only ever one active task at a time in this engine anyway)."""
+        with self._checkpoint_seq_lock:
+            self._checkpoint_seq_counter += 1
+            return self._checkpoint_seq_counter
+
+    def _write_checkpoint(self, task_id: str, checkpoint: Dict[str, Any], seq: int) -> None:
+        """The ONLY place that performs checkpoint I/O. Serializes writes for correctness, not
+        merely mutual exclusion: a write whose seq is lower than the highest seq already accepted
+        for this task_id is a stale snapshot that lost the race to reach this lock -- even though
+        its underlying mutation may have happened earlier in wall-clock time, a HIGHER-seq write
+        already recorded itself first, so this one is skipped rather than overwriting newer data
+        with older. Never holds _approval_lock."""
+        with self._checkpoint_write_lock:
+            if seq < self._checkpoint_latest_seq.get(task_id, -1):
+                return
+            self._checkpoint_latest_seq[task_id] = seq
+            try:
+                if postgres_manager.is_connected():
+                    postgres_manager.save_checkpoint(checkpoint)
+            except Exception as e:
+                print(f"[TASK ENGINE] PostgreSQL checkpoint save failed: {e}")
+            try:
+                checkpoint_file = os.path.join(self._checkpoint_dir, f"{task_id}.json")
+                with open(checkpoint_file, "w", encoding="utf-8") as f:
+                    json.dump(checkpoint, f, indent=2, default=str)
+            except Exception as e:
+                print(f"[TASK ENGINE] Local checkpoint save failed: {e}")
+
+    def _snapshot_checkpoint_locked(self, task: Task) -> Tuple[str, Dict[str, Any], int]:
+        """Must be called while still holding _approval_lock, immediately after a transition
+        finalizes. Captures the checkpoint snapshot AND its ordering sequence number atomically
+        with the mutation itself -- the snapshot can never be half-applied by a concurrent
+        mutation on another thread, and the seq correctly reflects true mutation order even
+        though the actual write (real I/O) happens later, outside the lock."""
+        seq = self._next_checkpoint_seq()
+        checkpoint = task.to_checkpoint()
+        task.checkpoint = checkpoint
+        return task.task_id, checkpoint, seq
+
+    def _save_checkpoint(self, task: Optional[Task] = None) -> None:
+        """Persists a checkpoint for the GIVEN task -- never implicitly self._active_task, which
+        create_task() can reassign to a brand-new Task object on another thread between a
+        transition finishing and this being called; checkpointing self._active_task unconditionally
+        would then silently persist the WRONG task. Legacy (pre-V14.x, non-approval-lock) call
+        sites pass no argument and keep their existing self._active_task-at-call-time behavior,
+        unchanged -- they have no lock-release gap before this call, so there is nothing to
+        re-target for them."""
+        target = task if task is not None else self._active_task
+        if not target:
             return
-        
-        checkpoint = self._active_task.to_checkpoint()
-        self._active_task.checkpoint = checkpoint
-        
-        # Save to PostgreSQL task_checkpoints table
-        try:
-            if postgres_manager.is_connected():
-                postgres_manager.save_checkpoint(checkpoint)
-        except Exception as e:
-            print(f"[TASK ENGINE] PostgreSQL checkpoint save failed: {e}")
-        
-        # Save to local file (backup)
-        try:
-            checkpoint_file = os.path.join(self._checkpoint_dir, f"{self._active_task.task_id}.json")
-            with open(checkpoint_file, "w", encoding="utf-8") as f:
-                json.dump(checkpoint, f, indent=2, default=str)
-        except Exception as e:
-            print(f"[TASK ENGINE] Local checkpoint save failed: {e}")
+        seq = self._next_checkpoint_seq()
+        checkpoint = target.to_checkpoint()
+        target.checkpoint = checkpoint
+        self._write_checkpoint(target.task_id, checkpoint, seq)
 
     def _load_checkpoint(self, task_id: str) -> Optional[Task]:
         """Loads task from checkpoint file."""
