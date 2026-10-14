@@ -15,6 +15,15 @@ MAX_MEMORIES_PER_OWNER = 40
 MAX_RECALL_ITEMS = 4
 MAX_FACT_KEY_CHARS = 96
 
+# Only these explicit, low-impact values may influence conversation phrasing.
+# They are not commands, model parameters, or voice-engine configuration.
+_PREFERENCE_PATTERNS = (
+    ("reply_language", re.compile(r"(?i)^my\s+preferred\s+(?:reply|response|conversation)\s+language\s+is\s+(english|hindi|marathi)\.?$")),
+    ("response_length", re.compile(r"(?i)^my\s+preferred\s+response\s+length\s+is\s+(concise|short|balanced|detailed)\.?$")),
+    ("conversation_style", re.compile(r"(?i)^my\s+preferred\s+(?:conversation(?:al)?|response)\s+style\s+is\s+(direct|formal|casual|technical)\.?$")),
+    ("voice", re.compile(r"(?i)^my\s+preferred\s+installed\s+voice\s+is\s+(default|tactical)\.?$")),
+)
+
 _SECRETISH = re.compile(
     r"(?i)("
     r"api[_-]?key|bearer\b|password|passwd|\bpwd\b|"
@@ -336,6 +345,43 @@ def list_personal_memories(owner_id: str, *, limit: int = MAX_RECALL_ITEMS) -> T
     return tuple(out)
 
 
+def forget_personal_memory(owner_id: str, fact_key: str) -> Tuple[bool, str, str]:
+    """Delete one explicit owner fact, never a transcript or another owner's row.
+
+    ``fact_key`` is the stable key already exposed to the authenticated owner
+    history view; it is not an authorization token.  The caller still supplies
+    owner identity solely from the authenticated server session.
+    """
+    owner = str(owner_id or "").strip()[:64]
+    key = str(fact_key or "").strip()[:MAX_FACT_KEY_CHARS]
+    if not owner or not key:
+        return False, "INVALID_MEMORY", "That saved memory could not be removed."
+    if _USE_TEST_STORE:
+        with _LOCK:
+            rows = _TEST_ROWS.get(owner, [])
+            retained = [row for row in rows if str(row.get("fact_key") or "") != key]
+            if len(retained) == len(rows):
+                return False, "NOT_FOUND", "That saved memory was not found."
+            _TEST_ROWS[owner] = retained
+        return True, "FORGOTTEN", "That saved memory was removed."
+    try:
+        ensure_personal_memory_schema()
+        from database.postgres_db import postgres_manager
+        with postgres_manager.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "DELETE FROM v8_personal_memories WHERE owner_id = %s AND fact_key = %s",
+                    (owner, key),
+                )
+                removed = int(cur.rowcount or 0)
+            conn.commit()
+        if not removed:
+            return False, "NOT_FOUND", "That saved memory was not found."
+        return True, "FORGOTTEN", "That saved memory was removed."
+    except Exception:
+        return False, "STORE_FAILED", "That saved memory could not be removed."
+
+
 def search_personal_memories(
     owner_id: str,
     query: str,
@@ -372,6 +418,35 @@ def search_personal_memories(
         ))
     scored.sort(key=lambda h: (-h.relevance, h.fact_key, h.content))
     return tuple(scored[:lim])
+
+
+def conversation_preferences(owner_id: str) -> Dict[str, str]:
+    """Return a small allowlisted preference view from explicit saved facts.
+
+    This is intentionally a read-only interpretation layer: arbitrary facts,
+    transcript text, and sensitive values can never become prompt controls.
+    Later explicit facts win, matching the normal update semantics.
+    """
+    owner = str(owner_id or "").strip()[:64]
+    if not owner or owner == "public_converse":
+        return {}
+    result: Dict[str, str] = {}
+    rows = sorted(_load_owner_rows(owner), key=lambda row: float(row.get("updated_at") or 0))
+    for row in rows:
+        content = str(row.get("content") or "")[:MAX_CONTENT_CHARS]
+        if is_sensitive_memory_content(content):
+            continue
+        for key, pattern in _PREFERENCE_PATTERNS:
+            matched = pattern.match(content.strip())
+            if not matched:
+                continue
+            value = matched.group(1).lower()
+            if key == "reply_language":
+                value = {"english": "en", "hindi": "hi", "marathi": "mr"}[value]
+            elif key == "response_length" and value == "short":
+                value = "concise"
+            result[key] = value
+    return result
 
 
 # Narrow personal-fact questions only — not general conversation bypass.

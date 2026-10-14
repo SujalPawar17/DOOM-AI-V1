@@ -72,10 +72,9 @@ document.addEventListener("DOMContentLoaded", () => {
     const btnHandsfreeToggle = document.getElementById("btn-handsfree-toggle");
     const handsfreeIcon = document.getElementById("handsfree-icon") || { textContent: '' };
     const handsfreeLabel = document.getElementById("handsfree-label") || { textContent: '' };
-    const btnScheduleBriefing = document.getElementById("btn-schedule-briefing");
-    const scheduleTimeLabel = document.getElementById("schedule-time-label") || { textContent: '' };
     const btnGestureToggle = document.getElementById("btn-gesture-toggle");
     const btnClapToggle = document.getElementById("btn-clap-toggle");
+    const voiceLanguage = document.getElementById("voice-language");
     const clapIcon = document.getElementById("clap-icon") || { textContent: '' };
     const clapLabel = document.getElementById("clap-label") || { textContent: '' };
 
@@ -156,6 +155,11 @@ document.addEventListener("DOMContentLoaded", () => {
     // that was shown can vanish when the next status line overwrites the live response panel.
     const responseHistory = [];
     function recordAssistantResponse(source, text, tone) {
+        // Phase 3 (DOOM UI): the first real response flips Home from idle-core-focused to
+        // conversation-focused (doom-theme.css reflows on this attribute). This is the single
+        // function every existing response path already calls -- no new store, no new trigger.
+        const centerCol = document.querySelector(".home-col-center");
+        if (centerCol) centerCol.dataset.conversation = "active";
         const list = document.getElementById("response-history-list");
         const entry = { t: new Date(), source: String(source || "chat"), text: String(text || ""), tone: tone || "ok" };
         responseHistory.unshift(entry);
@@ -572,6 +576,11 @@ document.addEventListener("DOMContentLoaded", () => {
     let lastSpokenTime = 0;
     let micGeneration = 0;
     let commandInFlight = false;
+    // The dashboard's server-side clap session owns local microphone capture.
+    // Keep the browser Web Speech listener from racing it or transcribing the
+    // server-side TTS response; manual mic toggling can re-enable that optional
+    // browser listener outside a clap conversation.
+    let browserRecognitionSuppressed = false;
 
     function persistAudioPrefs() {
         try {
@@ -658,6 +667,7 @@ document.addEventListener("DOMContentLoaded", () => {
     function setMicEnabled(on) {
         micGeneration += 1;
         state.handsFree = !!on;
+        browserRecognitionSuppressed = false;
         persistAudioPrefs();
         syncMicUi();
         syncClapSensor();
@@ -707,7 +717,7 @@ document.addEventListener("DOMContentLoaded", () => {
             }
         }
         // Resume hands-free listening only AFTER DOOM stopped talking (the mic must not hear DOOM).
-        if (state.handsFree && recognition && !commandInFlight) {
+        if (state.handsFree && recognition && !commandInFlight && !browserRecognitionSuppressed) {
             try { recognition.start(); } catch (e) {}
         }
     }
@@ -715,6 +725,7 @@ document.addEventListener("DOMContentLoaded", () => {
     function explainVoiceOutcome(o) {
         const reason = (o && o.reason) ? " (" + o.reason + ")" : "";
         switch (o && o.status) {
+            case "UNAVAILABLE_LANGUAGE": return "Local speech is unavailable for " + (o.language || "this language") + ". Text is shown instead.";
             case "UNAVAILABLE": return "Voice unavailable: no local speech engine is ready" + reason + ". Text is shown instead.";
             case "ERROR": return "Voice error" + reason + ". Text is shown instead.";
             default: return "Voice did not start (" + ((o && o.status) || "unknown") + "). Text is shown instead.";
@@ -768,7 +779,7 @@ document.addEventListener("DOMContentLoaded", () => {
     }
 
     // Speak a finished assistant response through the V9 voice (server side, local). Muted = text only, by design.
-    async function speakText(text) {
+    async function speakText(text, lang = null) {
         if (!state.voiceEnabled || !text) return;          // muted (or nothing to say): text only
 
         const clean = String(text).replace(/[*#_`~]/g, "").slice(0, 2000).trim();
@@ -795,7 +806,7 @@ document.addEventListener("DOMContentLoaded", () => {
         try {
             const res = await fetch("/api/voice/speak", {
                 method: "POST", headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ text: clean })
+                body: JSON.stringify({ text: clean, lang: lang })
             });
             outcome = await res.json().catch(() => ({}));
             if (!res.ok) outcome = { status: "ERROR", reason: "HTTP_" + res.status };
@@ -821,6 +832,39 @@ document.addEventListener("DOMContentLoaded", () => {
     syncVoiceMute();
     syncClapSensor();
 
+    async function syncVoiceLanguage() {
+        if (!voiceLanguage) return;
+        try {
+            const res = await fetch("/api/voice/language");
+            const data = await res.json();
+            if (res.ok && data && ["auto", "en", "hi", "mr"].includes(data.language)) {
+                voiceLanguage.value = data.language;
+            }
+        } catch (e) { /* Voice language defaults to Auto when the dashboard is unavailable. */ }
+    }
+    if (voiceLanguage) {
+        voiceLanguage.addEventListener("change", async () => {
+            const selected = voiceLanguage.value;
+            try {
+                // The capture hint is owner-controlled dashboard state.  Keep
+                // the existing authenticated boundary rather than silently
+                // downgrading this POST to a public preference write.
+                const meta = await getAskMeta();
+                if (!meta.csrf) throw new Error("ASK session required");
+                const res = await fetchSameOrigin("/api/voice/language", {
+                    method: "POST", headers: { "Content-Type": "application/json", "X-DOOM-CSRF": meta.csrf },
+                    body: JSON.stringify({ language: selected })
+                });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok) throw new Error(data.detail || "language update failed");
+            } catch (e) {
+                setVoiceNote("Voice language could not be updated. Auto-detect remains active.", "warn");
+                await syncVoiceLanguage();
+            }
+        });
+        syncVoiceLanguage();
+    }
+
     if (btnVoiceToggle) {
         btnVoiceToggle.addEventListener("click", () => {
             setSpeakerEnabled(!state.voiceEnabled);
@@ -845,7 +889,7 @@ document.addEventListener("DOMContentLoaded", () => {
         recognition.lang = "en-US";
 
         recognition.onstart = () => {
-            if (!state.handsFree) {
+            if (!state.handsFree || browserRecognitionSuppressed) {
                 try { recognition.stop(); } catch (e) {}
                 return;
             }
@@ -860,7 +904,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
         recognition.onresult = (event) => {
             const genAtCallback = micGeneration;
-            if (!state.handsFree) return;
+            if (!state.handsFree || browserRecognitionSuppressed) return;
             if (genAtCallback !== micGeneration) return; // late callback after mute
             if (state.coreState === "EXECUTING" || commandInFlight) {
                 console.log("[DOOM VOICE] Ignoring speech while busy/executing.");
@@ -890,7 +934,7 @@ document.addEventListener("DOMContentLoaded", () => {
             // Music Voice Controls
             if (lower.includes("play music") || lower.includes("start music") || lower.includes("play synthwave")) {
                 playMusicStation(0);
-                speakText("Engaging Cyberpunk Synthwave focus stream, Boss Sujal.");
+                speakText("Engaging Cyberpunk Synthwave focus stream, Sir Sujal.");
                 return;
             } else if (lower.includes("play lofi") || lower.includes("play lo-fi") || lower.includes("chill music")) {
                 playMusicStation(1);
@@ -925,7 +969,7 @@ document.addEventListener("DOMContentLoaded", () => {
                     }
                 }
                 if (cleanPrompt) {
-                    // Do not overwrite typed text if the user is actively composing.
+                    // Do not interrupt a manually composed draft with browser speech.
                     const typing = document.activeElement === commandInput
                         && commandInput
                         && commandInput.value
@@ -936,8 +980,11 @@ document.addEventListener("DOMContentLoaded", () => {
                         return;
                     }
                     if (!state.handsFree || genAtCallback !== micGeneration) return;
-                    if (commandInput) commandInput.value = cleanPrompt;
-                    executeGoal(cleanPrompt);
+                    // Voice transcripts belong in the read-only response history, never in the
+                    // manual command field.  Do not let executeGoal's normal manual-submit
+                    // cleanup erase a draft that was typed while hands-free mode was active.
+                    recordAssistantResponse("voice transcript", cleanPrompt, "info");
+                    executeGoal(cleanPrompt, { clearInput: false });
                 }
             }
         };
@@ -958,7 +1005,7 @@ document.addEventListener("DOMContentLoaded", () => {
         };
 
         recognition.onend = () => {
-            if (state.handsFree && state.coreState !== "EXECUTING") {
+            if (state.handsFree && !browserRecognitionSuppressed && state.coreState !== "EXECUTING") {
                 try { recognition.start(); } catch (err) {}
             } else {
                 state.isRecording = false;
@@ -967,13 +1014,13 @@ document.addEventListener("DOMContentLoaded", () => {
                     termStatusIndicator.textContent = "";
                     termStatusIndicator.classList.remove("active");
                 }
-                if (responseMeta && state.handsFree) responseMeta.textContent = "Ready";
+                if (responseMeta && state.handsFree && !browserRecognitionSuppressed) responseMeta.textContent = "Ready";
                 else if (responseMeta && !state.handsFree) responseMeta.textContent = "Ready (listening off)";
             }
         };
 
         const startHandsFree = () => {
-            if (state.handsFree && !state.isRecording) {
+            if (state.handsFree && !browserRecognitionSuppressed && !state.isRecording) {
                 try { recognition.start(); } catch (e) {}
             }
             window.removeEventListener("click", startHandsFree);
@@ -1090,28 +1137,15 @@ document.addEventListener("DOMContentLoaded", () => {
         });
     });
 
-    // ─────────────────────────────────────────────────────────────────────────
-    // 9. Morning Routine Scheduler
-    // ─────────────────────────────────────────────────────────────────────────
-    if (btnScheduleBriefing) {
-        btnScheduleBriefing.addEventListener("click", async () => {
-            const current = scheduleTimeLabel.textContent.replace(" AM", "").replace(" PM", "");
-            const newTime = prompt("Set Daily Morning Briefing Alarm (24h format HH:MM, e.g. 09:00):", current || "09:00");
-            if (newTime && /^\d{1,2}:\d{2}$/.test(newTime.trim())) {
-                try {
-                    await fetch("/api/settings/briefing_time", {
-                        method: "POST",
-                        headers: { "Content-Type": "application/json" },
-                        body: JSON.stringify({ time_str: newTime.trim() })
-                    });
-                    scheduleTimeLabel.textContent = `${newTime.trim()} ALARM`;
-                    alert(`Daily Briefing Alarm configured for ${newTime.trim()}! DOOM will awaken and brief you automatically.`);
-                } catch (e) {
-                    console.error("Scheduler update error:", e);
-                }
-            }
-        });
-    }
+    // Phase 5 (DOOM UI) cleanup: the Morning Routine Scheduler's trigger button
+    // (#btn-schedule-briefing / #schedule-time-label) does not exist anywhere in the current
+    // index.html -- this handler was permanently dead code, unreachable by the owner. It also
+    // claimed "DOOM will awaken and brief you automatically," which was never true: nothing in
+    // the backend (dashboard/server.py, doom.py) ever reads SCHEDULED_BRIEFING_TIME and acts on
+    // it; only the setting's GET/POST storage exists. Removed rather than fixed-in-place, since
+    // there is no reachable UI left for it to serve. The scheduler stays disabled, per
+    // instruction; building a real trigger would mean a background check loop, which is new
+    // scheduling/monitoring and needs separate authorization.
 
     // ─────────────────────────────────────────────────────────────────────────
     // 10. Iron Man Webcam Hand Gesture Vision Sensor (Speech-Aware)
@@ -1218,10 +1252,55 @@ document.addEventListener("DOMContentLoaded", () => {
     // ─────────────────────────────────────────────────────────────────────────
     // 11. WebSocket Client: Real-Time Telemetry, Sentinel & Morning Routine
     // ─────────────────────────────────────────────────────────────────────────
-    function initWebSocket() {
+    // ASK UX fix: the telemetry WebSocket is gated by the exact same session as everything
+    // else (core/v14/http_boundary.py's SecurityBoundaryMiddleware) -- attempting it, and
+    // blindly retrying every 3s forever, while genuinely unauthenticated produced the observed
+    // "WebSocket /ws/telemetry -> 403 Forbidden, repeated" log pattern and an endless
+    // "Reconnecting..." label that was never going to resolve on its own. getAskMeta() (a plain
+    // HTTP call with a real, reliable status code) is checked FIRST, before ever opening the
+    // socket or scheduling a retry -- unlike the WS close event, which core/v14/http_boundary.py's
+    // _deny() forces every browser to collapse to a generic code-1006 handshake failure
+    // (verified in V14.10.1; still true, not re-litigated here).
+    let wsLockedListenerArmed = false;
+    let currentWs = null;
+    document.addEventListener("doom:ask-locked", () => {
+        // Requirement: after expiry/revocation, stop protected polling and close authenticated
+        // connections -- rather than letting a still-open socket sit idle until it happens to
+        // drop on its own. Closing it drives the existing ws.onclose path, which re-checks auth
+        // and correctly lands on "Session locked" instead of a blind reconnect attempt.
+        if (currentWs && currentWs.readyState === WebSocket.OPEN) currentWs.close();
+    });
+    function showSessionLocked() {
+        state.wsConnected = false;
+        const wsDot = document.getElementById("ws-status-dot");
+        const wsLabel = document.getElementById("ws-status-label");
+        if (wsDot) wsDot.classList.add("disconnected");
+        if (wsLabel) wsLabel.textContent = "Session locked";
+        const stateText = document.getElementById("core-state-text");
+        const subText = document.getElementById("core-sub-text");
+        if (stateText) stateText.textContent = "DOOM LOCKED";
+        if (subText) subText.textContent = "Unlock ASK to connect.";
+        if (!wsLockedListenerArmed) {
+            wsLockedListenerArmed = true;
+            document.addEventListener("doom:ask-unlocked", () => {
+                wsLockedListenerArmed = false;
+                initWebSocket();
+            }, { once: true });
+        }
+    }
+
+    async function initWebSocket() {
+        const wsLabelEl = document.getElementById("ws-status-label");
+        if (wsLabelEl && wsLabelEl.textContent !== "Online") wsLabelEl.textContent = "Checking session…";
+        const meta = await getAskMeta();
+        if (!meta.authed) {
+            showSessionLocked();
+            return; // no blind retry while genuinely locked -- doom:ask-unlocked restarts this
+        }
         const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
         const wsUrl = `${protocol}//${window.location.host}/ws/telemetry`;
         const ws = new WebSocket(wsUrl);
+        currentWs = ws;
 
         ws.onopen = () => {
             state.wsConnected = true;
@@ -1230,6 +1309,15 @@ document.addEventListener("DOMContentLoaded", () => {
             const wsLabel = document.getElementById("ws-status-label");
             if (wsDot) wsDot.classList.remove("disconnected");
             if (wsLabel) wsLabel.textContent = "Online";
+            // Connected, but no doom_state has arrived yet this connection -- "awaiting" is the
+            // truthful word for this specific instant, not yet re-claiming a live execution state
+            // (the first telemetry_update message corrects this within ~1.5s if there's more to say).
+            if (state.coreState !== "SPEAKING" && state.coreState !== "EXECUTING") {
+                const stateText = document.getElementById("core-state-text");
+                const subText = document.getElementById("core-sub-text");
+                if (stateText) stateText.textContent = "DOOM ONLINE";
+                if (subText) subText.textContent = "Awaiting command";
+            }
         };
 
         ws.onmessage = (event) => {
@@ -1277,13 +1365,28 @@ document.addEventListener("DOMContentLoaded", () => {
                         taskCard.style.display = "none";
                     }
 
-                    if (msg.sentinel_alert && sentinelBanner) {
-                        sentinelMsg.textContent = `SENTINEL ALERT [${msg.sentinel_alert.level}]: ${msg.sentinel_alert.msg}`;
-                        sentinelBanner.style.display = "flex";
+                    // Phase 4 (DOOM UI): the Sentinel Watchdog (CPU/RAM threshold check, computed
+                    // fresh every ~1.5s tick in /ws/telemetry) is a real, already-active production
+                    // alert -- but this handler only ever showed the banner, never hid it once the
+                    // condition resolved. A CPU spike that lasted one tick stayed displayed as an
+                    // ongoing critical alert indefinitely (until a manual Dismiss click), which is
+                    // exactly the kind of stale/false status this project's truthfulness rules
+                    // apply to. Now mirrors the live condition each tick, both ways.
+                    if (sentinelBanner) {
+                        if (msg.sentinel_alert) {
+                            sentinelMsg.textContent = `SENTINEL ALERT [${msg.sentinel_alert.level}]: ${msg.sentinel_alert.msg}`;
+                            sentinelBanner.style.display = "flex";
+                        } else {
+                            sentinelBanner.style.display = "none";
+                        }
                     }
                 } else if (msg.type === "scheduled_briefing") {
-                    speakText(msg.response || "Morning protocol initiated, Boss Sujal.");
+                    speakText(msg.response || "Morning protocol initiated, Sir Sujal.");
                 } else if (msg.type === "clap_detected") {
+                    browserRecognitionSuppressed = true;
+                    if (recognition) {
+                        try { recognition.stop(); } catch (e) {}
+                    }
                     console.log("[DOOM HUD] 👏 Acoustic clap detected!");
                     state.coreState = "EXECUTING";
                     coreStateText.textContent = "DOOM ONLINE";
@@ -1292,13 +1395,32 @@ document.addEventListener("DOMContentLoaded", () => {
                         termStatusIndicator.classList.add("active");
                     }
                     responseMeta.textContent = `Online // ${msg.timestamp}`;
-                    responseContent.textContent = "DOOM is online. At your service, Boss. Listening for command...";
+                    responseContent.textContent = "DOOM is online. At your service, Sir. Listening for command...";
                     if (btnClapToggle) btnClapToggle.classList.add("recording");
                 } else if (msg.type === "clap_command") {
                     console.log("[DOOM HUD] Command received:", msg.command);
-                    commandInput.value = msg.command;
-                    responseMeta.textContent = `Command Recognized: "${msg.command}"`;
+                    // Server-side clap/STT is authoritative for hands-free sessions.  Keep its
+                    // recognized speech in the read-only history; #command-input is reserved
+                    // exclusively for text the owner types.
+                    const language = String(msg.language || "unknown").toUpperCase();
+                    recordAssistantResponse("voice transcript", `[${language}] ${msg.command}`, "info");
+                    responseMeta.textContent = `Command Recognized [${language}]: "${msg.command}"`;
                     responseContent.textContent = `Processing: "${msg.command}"...`;
+                    if (msg.speech_available === false) {
+                        setVoiceNote(`Local speech is unavailable for ${language}. Text response will be shown.`, "info");
+                    }
+                } else if (msg.type === "voice_listening") {
+                    state.coreState = "LISTENING";
+                    coreStateText.textContent = "LISTENING";
+                    responseMeta.textContent = `Listening // ${msg.timestamp}`;
+                } else if (msg.type === "voice_thinking") {
+                    state.coreState = "THINKING";
+                    coreStateText.textContent = "THINKING";
+                    responseMeta.textContent = `Thinking // ${msg.timestamp}`;
+                } else if (msg.type === "voice_speaking") {
+                    state.coreState = "SPEAKING";
+                    coreStateText.textContent = "SPEAKING";
+                    responseMeta.textContent = `Speaking // ${msg.timestamp}`;
                 } else if (msg.type === "clap_standby") {
                     if (btnClapToggle) btnClapToggle.classList.remove("recording");
                     state.coreState = "IDLE";
@@ -1308,7 +1430,17 @@ document.addEventListener("DOMContentLoaded", () => {
                         termStatusIndicator.classList.remove("active");
                     }
                     responseMeta.textContent = `Standby // ${msg.timestamp}`;
-                    responseContent.textContent = "Standing by, Boss.";
+                    responseContent.textContent = "Standing by, Sir.";
+                } else if (msg.type === "conversation_ended") {
+                    if (btnClapToggle) btnClapToggle.classList.remove("recording");
+                    state.coreState = "IDLE";
+                    coreStateText.textContent = "DOOM ONLINE";
+                    if (termStatusIndicator) {
+                        termStatusIndicator.textContent = "";
+                        termStatusIndicator.classList.remove("active");
+                    }
+                    responseMeta.textContent = `Conversation ended // ${msg.timestamp}`;
+                    responseContent.textContent = "Hands-free conversation stopped. Clap sensor is standing by.";
                 } else if (msg.type === "command_executed" || msg.type === "mode_triggered") {
 
                     if (btnClapToggle) btnClapToggle.classList.remove("recording");
@@ -1325,21 +1457,36 @@ document.addEventListener("DOMContentLoaded", () => {
             }
         };
 
-        ws.onclose = () => {
-            // V14.10.1: a close-code-based "ASK locked" distinction was attempted here and verified,
-            // live, NOT to work -- the security boundary denies an unauthenticated socket before
-            // websocket.accept() (core/v14/http_boundary.py _deny()), which the WebSocket spec
-            // requires every browser to surface as a generic failed-handshake close (code 1006,
-            // wasClean=false) regardless of the server's intended code. event.code is therefore
-            // never actually 4401 in a real browser; checking it here would silently never fire.
-            // The real reason ("ASK locked") is already shown accurately elsewhere on this same
-            // telemetry strip (Identity chip, Current Work card, Model chip), all driven by real
-            // HTTP response status codes, which (unlike a WS handshake) ARE reliably exposed to JS.
+        ws.onclose = async () => {
+            // V14.10.1: a close-code-based "ASK locked" distinction via event.code was verified,
+            // live, NOT to work -- core/v14/http_boundary.py's _deny() closes before
+            // websocket.accept(), which the WebSocket spec requires every browser to surface as a
+            // generic failed-handshake close (code 1006) regardless of the server's intended code.
+            // ASK UX fix: that doesn't block checking the REAL reason with a plain HTTP call
+            // before deciding how to react -- a transient network blip (still authenticated)
+            // should keep retrying as before; a session that is no longer valid (expired,
+            // revoked, or the backend that answers this socket restarted and lost it) must stop
+            // retrying and show the true reason instead of "Reconnecting..." forever.
             state.wsConnected = false;
+            const stillAuthed = (await getAskMeta()).authed;
+            if (!stillAuthed) {
+                showSessionLocked();
+                return;
+            }
             const wsDot = document.getElementById("ws-status-dot");
             const wsLabel = document.getElementById("ws-status-label");
             if (wsDot) wsDot.classList.add("disconnected");
             if (wsLabel) wsLabel.textContent = "Reconnecting…";
+            // V-UI fix: the center DOOM core previously kept showing its last (or default static
+            // placeholder) "DOOM ONLINE" text indefinitely while disconnected, because only
+            // ws.onmessage ever wrote to core-state-text/core-sub-text -- the center must never
+            // claim online while the authoritative link (this same socket) is down. doom-ui.js's
+            // syncCore() already dims the core visually from this same wsDot "disconnected" class;
+            // this makes the TEXT inside it agree with that same signal, not just the styling.
+            const stateText = document.getElementById("core-state-text");
+            const subText = document.getElementById("core-sub-text");
+            if (stateText) stateText.textContent = "DOOM OFFLINE";
+            if (subText) subText.textContent = "Reconnecting to backend…";
             setTimeout(initWebSocket, 3000);
         };
     }
@@ -1381,6 +1528,10 @@ document.addEventListener("DOMContentLoaded", () => {
 
         if (data.uptime_formatted) {
             if (uptimeDisplay) uptimeDisplay.textContent = `Up ${data.uptime_formatted}`;
+            // V-UI: also mirrored into the telemetry bar's UP chip, which stays visible at the
+            // compact header widths where .clock-uptime itself is hidden (see style.css ~1480px).
+            const tmUptimeVal = document.getElementById("tm-uptime-val");
+            if (tmUptimeVal) tmUptimeVal.textContent = data.uptime_formatted;
         }
 
         state.telemetryHistory.cpu.push(data.cpu_percent || 0);
@@ -1434,6 +1585,36 @@ document.addEventListener("DOMContentLoaded", () => {
         return fetch(url, opts);
     }
 
+    // Public, prompts-disabled conversation has no ASK cookie. Scope its
+    // bounded context to this browser tab, never to the old shared dashboard
+    // key. This is correlation only; it is not authentication.
+    let publicConversationIdCache = "";
+
+    function publicConversationId() {
+        const key = "doom.publicConversationId.v1";
+        if (/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(publicConversationIdCache)) {
+            return publicConversationIdCache;
+        }
+        try {
+            const existing = sessionStorage.getItem(key);
+            if (/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(existing || "")) {
+                publicConversationIdCache = existing;
+                return publicConversationIdCache;
+            }
+        } catch (_err) {
+            // Storage can be disabled (private/sandboxed browser contexts). The
+            // page-local cache below still preserves this tab's conversation.
+        }
+        publicConversationIdCache = (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function")
+            ? crypto.randomUUID()
+            : "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, function (c) {
+                const n = Math.floor(Math.random() * 16);
+                return (c === "x" ? n : ((n & 0x3) | 0x8)).toString(16);
+            });
+        try { sessionStorage.setItem(key, publicConversationIdCache); } catch (_err) {}
+        return publicConversationIdCache;
+    }
+
     async function getPublicV8Enabled() {
         try {
             const res = await fetchSameOrigin("/api/status");
@@ -1446,6 +1627,23 @@ document.addEventListener("DOMContentLoaded", () => {
         }
     }
 
+    // V14.16: owner-reversible flag (DOOM_ASK_UNLOCK_PROMPTS_DISABLED). While on, ordinary chat
+    // never needs an ASK session (see postTrustedV8Command) and the ASK unlock row/panel are
+    // hidden from the normal interface -- restoring the flag (and restarting) brings both back
+    // with no code change needed here.
+    let askPromptsDisabledCache = false;
+    async function getAskPromptsDisabled() {
+        try {
+            const res = await fetchSameOrigin("/api/status");
+            if (!res.ok) return askPromptsDisabledCache;
+            const data = await res.json();
+            if (data && typeof data.ask_prompts_disabled === "boolean") askPromptsDisabledCache = data.ask_prompts_disabled;
+            return askPromptsDisabledCache;
+        } catch (_err) {
+            return askPromptsDisabledCache;
+        }
+    }
+
     async function getAskMeta() {
         const res = await fetchSameOrigin("/api/proactive/session");
         if (!res.ok) return { csrf: "", v8: await getPublicV8Enabled(), authed: false };
@@ -1454,13 +1652,35 @@ document.addEventListener("DOMContentLoaded", () => {
         return { csrf: data.csrf || "", v8: Boolean(data.v8_enabled), authed: true };
     }
 
+    let askWasAuthed = false;
     async function refreshAskStatus() {
         const meta = await getAskMeta();
         v8AskCsrf = meta.csrf || "";
+        const promptsDisabled = await getAskPromptsDisabled();
+        document.body.dataset.askPromptsDisabled = promptsDisabled ? "1" : "0";
+        const v8AskSessionRow = document.getElementById("v8-ask-session");
+        if (v8AskSessionRow) v8AskSessionRow.hidden = promptsDisabled;
         if (v8AskStatus) {
             v8AskStatus.textContent = meta.authed ? "active" : "required";
         }
         if (v8AskUnlockForm) v8AskUnlockForm.hidden = Boolean(meta.authed);
+        // V-UI fix: the Current Work panel and the MODEL telemetry chip each fetch their
+        // ASK-session-gated data exactly once (page load / view switch) and cache whatever they
+        // got -- including a locked-state placeholder -- forever. Neither one was re-fetched when
+        // the session actually became active, so they kept showing "ASK locked" after a real
+        // unlock even though the IDENTITY chip (driven straight off v8AskStatus, below) correctly
+        // flipped to ACTIVE. Re-pull both, once, exactly on the locked->active transition.
+        if (meta.authed && !askWasAuthed) {
+            if (typeof loadWorkContext === "function") loadWorkContext();
+            if (typeof loadRoutedModels === "function") loadRoutedModels();
+            // ASK UX fix: the one reliable signal other scripts (doom-approvals.js,
+            // doom-os-panel.js) and initWebSocket() below have for "a real unlock just
+            // happened" -- a plain DOM event, not a new polling loop or a new auth mechanism.
+            document.dispatchEvent(new CustomEvent("doom:ask-unlocked"));
+        } else if (!meta.authed && askWasAuthed) {
+            document.dispatchEvent(new CustomEvent("doom:ask-locked"));
+        }
+        askWasAuthed = meta.authed;
         return meta;
     }
 
@@ -1492,21 +1712,7 @@ document.addEventListener("DOMContentLoaded", () => {
             await refreshAskStatus();
         });
     }
-    refreshAskStatus();
-
-    const v8CsStatus = document.getElementById("v8-cs-status");
-    const v8CsStart = document.getElementById("v8-cs-start");
-    const v8CsStop = document.getElementById("v8-cs-stop");
-    const v8CsBind = document.getElementById("v8-cs-bind");
-    const v8CsCandidates = document.getElementById("v8-cs-candidates");
-    const v8CsBindBtn = document.getElementById("v8-cs-bind-btn");
-    const v8CsBindStatus = document.getElementById("v8-cs-bind-status");
-
-    function hideBindPicker() {
-        if (v8CsBind) v8CsBind.hidden = true;
-        if (v8CsCandidates) v8CsCandidates.innerHTML = "";
-        if (v8CsBindStatus) v8CsBindStatus.textContent = "";
-    }
+    refreshAskStatus().then(refreshConversationMemoryMode);
 
     async function getLiveComputerSession() {
         const res = await fetchSameOrigin("/api/proactive/computer/sessions");
@@ -1519,22 +1725,6 @@ document.addEventListener("DOMContentLoaded", () => {
     async function getLiveComputerSessionId() {
         const live = await getLiveComputerSession();
         return live ? String(live.session_id || "") : "";
-    }
-
-    async function refreshComputerSessionStatus() {
-        const live = await getLiveComputerSession();
-        const sid = live ? String(live.session_id || "") : "";
-        const bound = Boolean(live && live.bound);
-        const title = live && live.bound_title ? String(live.bound_title) : "";
-        if (v8CsStatus) {
-            if (!sid) v8CsStatus.textContent = "none";
-            else if (bound) v8CsStatus.textContent = "BOUND: " + (title || sid.slice(0, 8));
-            else v8CsStatus.textContent = "OBSERVING " + sid.slice(0, 8);
-        }
-        if (v8CsStart) v8CsStart.hidden = Boolean(sid);
-        if (v8CsStop) v8CsStop.hidden = !sid;
-        if (bound) hideBindPicker();
-        return { sid, bound, live };
     }
 
     async function loadWindowCandidates(sid) {
@@ -1562,67 +1752,6 @@ document.addEventListener("DOMContentLoaded", () => {
         if (v8CsBindStatus) v8CsBindStatus.textContent = rows.length ? "Select a window, then bind." : "No candidate windows.";
     }
 
-    if (v8CsStart) {
-        v8CsStart.addEventListener("click", async () => {
-            const meta = await getAskMeta();
-            if (!meta.csrf) {
-                if (v8CsStatus) v8CsStatus.textContent = "ASK session required";
-                return;
-            }
-            const res = await fetchSameOrigin("/api/proactive/computer/sessions", {
-                method: "POST",
-                headers: { "Content-Type": "application/json", "X-DOOM-CSRF": meta.csrf },
-                body: "{}"
-            });
-            const st = await refreshComputerSessionStatus();
-            if (!res.ok) {
-                const data = await res.json().catch(() => ({}));
-                if (v8CsStatus) v8CsStatus.textContent = data.error || ("HTTP " + res.status);
-                return;
-            }
-            if (st.sid && !st.bound) await loadWindowCandidates(st.sid);
-        });
-    }
-    if (v8CsBindBtn) {
-        v8CsBindBtn.addEventListener("click", async () => {
-            const meta = await getAskMeta();
-            const st = await refreshComputerSessionStatus();
-            const cid = v8CsCandidates ? v8CsCandidates.value : "";
-            if (!meta.csrf || !st.sid || !cid) {
-                if (v8CsBindStatus) v8CsBindStatus.textContent = "Select a window first.";
-                return;
-            }
-            const res = await fetchSameOrigin(
-                "/api/proactive/computer/sessions/" + encodeURIComponent(st.sid) + "/bind-window",
-                {
-                    method: "POST",
-                    headers: { "Content-Type": "application/json", "X-DOOM-CSRF": meta.csrf },
-                    body: JSON.stringify({ candidate_id: cid })
-                }
-            );
-            const data = await res.json().catch(() => ({}));
-            if (!res.ok) {
-                if (v8CsBindStatus) v8CsBindStatus.textContent = data.error || ("HTTP " + res.status);
-                return;
-            }
-            await refreshComputerSessionStatus();
-        });
-    }
-    if (v8CsStop) {
-        v8CsStop.addEventListener("click", async () => {
-            const meta = await getAskMeta();
-            const sid = await getLiveComputerSessionId();
-            if (!meta.csrf || !sid) return;
-            await fetchSameOrigin("/api/proactive/computer/sessions/" + encodeURIComponent(sid) + "/stop", {
-                method: "POST",
-                headers: { "X-DOOM-CSRF": meta.csrf }
-            });
-            hideBindPicker();
-            await refreshComputerSessionStatus();
-        });
-    }
-    refreshComputerSessionStatus();
-
     async function postV8Authorize(decision) {
         if (!v8PendingPlanId || !v8AskCsrf) return;
         const res = await fetchSameOrigin("/api/proactive/v8/authorize", {
@@ -1649,10 +1778,227 @@ document.addEventListener("DOMContentLoaded", () => {
         v8AskCancel.addEventListener("click", () => postV8Authorize("cancel"));
     }
 
+    // V14.19: this deliberately asks the server whether the current HttpOnly
+    // session is valid.  It never derives memory mode from the ASK label.  A
+    // CSRF token is also required before the browser can POST private chat.
+    const conversationMemoryStatus = document.getElementById("conversation-memory-status");
+    function showConversationMemoryMode(privateActive) {
+        if (!conversationMemoryStatus) return;
+        conversationMemoryStatus.dataset.mode = privateActive ? "private" : "temporary";
+        conversationMemoryStatus.textContent = privateActive ? "Private Memory Active" : "Temporary Chat";
+    }
+    async function refreshConversationMemoryMode(askMeta) {
+        try {
+            const res = await fetchSameOrigin("/api/conversation/mode");
+            const data = res.ok ? await res.json() : null;
+            const csrf = askMeta ? askMeta.csrf : v8AskCsrf;
+            // Prompts-disabled is part of the selected ordinary-chat route:
+            // with it off, authenticated chat remains on the established ASK
+            // command route and must not advertise durable private chat here.
+            const privateActive = Boolean(data && data.private_available && csrf && askPromptsDisabledCache);
+            showConversationMemoryMode(privateActive);
+            return privateActive;
+        } catch (_err) {
+            showConversationMemoryMode(false);
+            return false;
+        }
+    }
+
+    // Private history is rendered only after the server verifies the HttpOnly
+    // owner session.  Nothing in this panel uses a browser-supplied owner id.
+    const conversationLibrary = document.getElementById("conversation-library");
+    const clThread = document.getElementById("cl-thread");
+    const clHistory = document.getElementById("cl-history");
+    const clFacts = document.getElementById("cl-facts");
+    const clStatus = document.getElementById("cl-status");
+    const clSearch = document.getElementById("cl-search");
+    const clSaveFact = document.getElementById("cl-save-fact");
+    const clReminders = document.getElementById("cl-reminders");
+    const clReminderTitle = document.getElementById("cl-reminder-title");
+    const clReminderDue = document.getElementById("cl-reminder-due");
+    const clTimezone = document.getElementById("cl-timezone");
+    let activePrivateThread = "default";
+    const setLibraryStatus = (text) => { if (clStatus) clStatus.textContent = text || ""; };
+    const addLibraryRow = (list, text, factKey) => {
+        if (!list) return;
+        const li = document.createElement("li");
+        li.textContent = text;
+        if (factKey) {
+            li.className = "cl-fact";
+            const forget = document.createElement("button");
+            forget.type = "button"; forget.textContent = "Forget";
+            forget.addEventListener("click", () => forgetSavedFact(factKey));
+            li.appendChild(forget);
+        }
+        list.appendChild(li);
+    };
+    const addReminderRow = (row) => {
+        if (!clReminders) return;
+        const li = document.createElement("li");
+        const status = String(row.status || "");
+        const due = Number(row.due_at || 0);
+        li.textContent = String(row.title || "") + " — " + status + " — " + (due ? new Date(due * 1000).toLocaleString() : "Unknown time") + " (" + String(row.timezone || "UTC") + ")";
+        if (status === "DUE") { li.classList.add("cl-reminder-due"); li.textContent += " — visible while this dashboard is running."; }
+        if (status === "SCHEDULED" || status === "DUE") {
+            for (const [label, action] of [["Complete", "complete"], ["Cancel", "cancel"]]) {
+                const button = document.createElement("button");
+                button.type = "button"; button.textContent = label;
+                button.addEventListener("click", () => updateReminder(String(row.reminder_id || ""), action));
+                li.appendChild(button);
+            }
+        }
+        clReminders.appendChild(li);
+    };
+    async function refreshConversationLibrary(searchText = "") {
+        const meta = await refreshAskStatus();
+        const available = await refreshConversationMemoryMode(meta);
+        if (!conversationLibrary) return;
+        conversationLibrary.hidden = !available;
+        if (!available) return;
+        const params = new URLSearchParams({thread_id: activePrivateThread, limit: "20"});
+        if (searchText) params.set("query", searchText.slice(0, 120));
+        const [threadsRes, historyRes, factsRes, remindersRes, timezoneRes] = await Promise.all([
+            fetchSameOrigin("/api/conversation/threads"),
+            fetchSameOrigin(searchText ? "/api/conversation/history/search?" + params : "/api/conversation/history?" + params),
+            fetchSameOrigin("/api/conversation/memories?limit=10"),
+            fetchSameOrigin("/api/reminders?limit=10"),
+            fetchSameOrigin("/api/owner/timezone"),
+        ]);
+        const [threads, history, facts, reminders, timezone] = await Promise.all([
+            threadsRes.json().catch(() => ({})), historyRes.json().catch(() => ({})), factsRes.json().catch(() => ({})), remindersRes.json().catch(() => ({})), timezoneRes.json().catch(() => ({})),
+        ]);
+        if (clTimezone) clTimezone.value = String(timezone.timezone || "");
+        if (!threadsRes.ok || !historyRes.ok || !factsRes.ok || !remindersRes.ok) { setLibraryStatus("Private memory is temporarily unavailable."); return; }
+        if (clThread) {
+            clThread.innerHTML = "";
+            (threads.threads || []).forEach((row) => {
+                const option = document.createElement("option");
+                option.value = String(row.thread_id || "default");
+                option.textContent = option.value + " (" + String(row.exchanges || 0) + ")";
+                option.selected = option.value === activePrivateThread;
+                clThread.appendChild(option);
+            });
+            if (!clThread.options.length) { const option = document.createElement("option"); option.value = "default"; option.textContent = "default"; clThread.appendChild(option); }
+        }
+        if (clHistory) {
+            clHistory.innerHTML = "";
+            (history.exchanges || []).forEach((row) => addLibraryRow(clHistory, "You: " + String(row.user || "") + "\nDOOM: " + String(row.assistant || "")));
+            if (!(history.exchanges || []).length) addLibraryRow(clHistory, searchText ? "No matching transcript turns." : "No stored transcript turns in this thread.");
+        }
+        if (clFacts) {
+            clFacts.innerHTML = "";
+            (facts.memories || []).forEach((row) => addLibraryRow(clFacts, String(row.content || ""), String(row.fact_key || "")));
+            if (!(facts.memories || []).length) addLibraryRow(clFacts, "No explicit saved facts.");
+        }
+        if (clReminders) {
+            clReminders.innerHTML = "";
+            (reminders.reminders || []).forEach((row) => {
+                const suffix = row.status === "DUE" ? " — DUE (shown while dashboard is running)" : " — " + String(row.status || "");
+                addReminderRow(row);
+            });
+            if (!(reminders.reminders || []).length) addLibraryRow(clReminders, "No local reminders.");
+        }
+        const dueCount = (reminders.reminders || []).filter((row) => row.status === "DUE").length;
+        if (dueCount) {
+            setLibraryStatus(dueCount + " reminder" + (dueCount === 1 ? " is" : "s are") + " due. Shown only while this dashboard is running.");
+        } else {
+            setLibraryStatus(searchText ? "Showing lexical matches in " + activePrivateThread + "." : "Thread: " + activePrivateThread);
+        }
+    }
+    async function forgetSavedFact(factKey) {
+        const meta = await refreshAskStatus();
+        if (!meta.csrf) return;
+        const res = await fetchSameOrigin("/api/conversation/memories/forget", {method:"POST", headers:{"Content-Type":"application/json","X-DOOM-CSRF":meta.csrf}, body:JSON.stringify({fact_key:factKey})});
+        setLibraryStatus(res.ok ? "Saved fact removed." : "Saved fact could not be removed.");
+        if (res.ok) refreshConversationLibrary();
+    }
+    async function saveExplicitFact() {
+        const content = String(clSaveFact?.value || "").trim();
+        if (!content) { setLibraryStatus("Enter an explicit fact to save."); return; }
+        const meta = await refreshAskStatus();
+        if (!meta.csrf) { setLibraryStatus("Private Memory Active is required."); return; }
+        const res = await fetchSameOrigin("/api/conversation/memories/save", {
+            method:"POST", headers:{"Content-Type":"application/json","X-DOOM-CSRF":meta.csrf}, body:JSON.stringify({content})
+        });
+        const data = await res.json().catch(() => ({}));
+        setLibraryStatus(res.ok && data.ok ? "Saved fact committed." : String(data.response || "Saved fact could not be saved."));
+        if (res.ok && data.ok) { if (clSaveFact) clSaveFact.value = ""; refreshConversationLibrary(); }
+    }
+    async function updateReminder(reminderId, action) {
+        if (!reminderId || !["complete", "cancel"].includes(action)) return;
+        const meta = await refreshAskStatus(); if (!meta.csrf) return;
+        const res = await fetchSameOrigin("/api/reminders/" + encodeURIComponent(reminderId) + "/" + action, {
+            method:"POST", headers:{"Content-Type":"application/json","X-DOOM-CSRF":meta.csrf}, body:"{}"
+        });
+        const data = await res.json().catch(() => ({}));
+        setLibraryStatus(res.ok && data.ok ? "Reminder " + (action === "complete" ? "completed." : "cancelled.") : "Reminder state was not changed.");
+        if (res.ok && data.ok) refreshConversationLibrary();
+    }
+    document.getElementById("cl-refresh")?.addEventListener("click", () => refreshConversationLibrary());
+    clThread?.addEventListener("change", () => { activePrivateThread = clThread.value || "default"; refreshConversationLibrary(); });
+    document.getElementById("cl-search-btn")?.addEventListener("click", () => refreshConversationLibrary(clSearch?.value || ""));
+    document.getElementById("cl-save-fact-btn")?.addEventListener("click", saveExplicitFact);
+    document.getElementById("cl-timezone-save")?.addEventListener("click", async () => {
+        const timezone = String(clTimezone?.value || "").trim();
+        const meta = await refreshAskStatus(); if (!meta.csrf) return;
+        const res = await fetchSameOrigin("/api/owner/timezone", {method:"POST", headers:{"Content-Type":"application/json","X-DOOM-CSRF":meta.csrf}, body:JSON.stringify({timezone})});
+        const data = await res.json().catch(() => ({}));
+        setLibraryStatus(res.ok && data.ok ? "Timezone saved." : "Timezone must be a valid IANA identifier.");
+    });
+    document.getElementById("cl-reminder-create")?.addEventListener("click", async () => {
+        const title = String(clReminderTitle?.value || "").trim();
+        const due_at = String(clReminderDue?.value || "");
+        if (!title || !due_at) { setLibraryStatus("Enter reminder text and a local scheduled time."); return; }
+        const meta = await refreshAskStatus(); if (!meta.csrf) return;
+        const timezone = String(clTimezone?.value || "").trim();
+        if (!timezone) { setLibraryStatus("Save your IANA timezone before creating a reminder."); return; }
+        const res = await fetchSameOrigin("/api/reminders", {method:"POST", headers:{"Content-Type":"application/json","X-DOOM-CSRF":meta.csrf}, body:JSON.stringify({title, due_at, timezone})});
+        const data = await res.json().catch(() => ({}));
+        setLibraryStatus(res.ok && data.ok ? "Reminder committed locally." : String(data.response || "Reminder was not created."));
+        if (res.ok && data.ok) { if (clReminderTitle) clReminderTitle.value = ""; if (clReminderDue) clReminderDue.value = ""; refreshConversationLibrary(); }
+    });
+    document.getElementById("cl-new-thread")?.addEventListener("click", () => {
+        const value = window.prompt("New private thread name (letters, numbers, _ or -):", "");
+        if (!value || !/^[A-Za-z0-9_-]{1,64}$/.test(value)) { if (value) setLibraryStatus("Invalid thread name."); return; }
+        activePrivateThread = value; refreshConversationLibrary();
+    });
+    document.getElementById("cl-delete-thread")?.addEventListener("click", async () => {
+        if (!window.confirm("Delete the selected conversation transcript? Explicit saved facts are not affected.")) return;
+        const meta = await refreshAskStatus(); if (!meta.csrf) return;
+        const res = await fetchSameOrigin("/api/conversation/history/delete", {method:"POST", headers:{"Content-Type":"application/json","X-DOOM-CSRF":meta.csrf}, body:JSON.stringify({thread_id:activePrivateThread})});
+        setLibraryStatus(res.ok ? "Conversation transcript deleted." : "Conversation deletion failed.");
+        if (res.ok) { activePrivateThread = "default"; refreshConversationLibrary(); }
+    });
+    refreshConversationLibrary();
+    // This browser-only polling exists only while the authenticated private
+    // panel is visible. It does not create a service or imply OS delivery.
+    window.setInterval(() => { if (conversationLibrary && !conversationLibrary.hidden) refreshConversationLibrary(); }, 30000);
+
     async function postTrustedV8Command(goalText) {
         const askMeta = await refreshAskStatus();
         v8AskCsrf = askMeta.csrf || "";
+        const privateMemoryActive = await refreshConversationMemoryMode(askMeta);
         if (askMeta.v8 && !askMeta.csrf) {
+            // V14.16: with ASK prompts disabled, ordinary conversation is answered by the
+            // strictly conversation-only /api/converse path instead of being blocked -- it
+            // cannot execute a tool or touch private data regardless of this flag (see the
+            // route's own docstring in dashboard/server.py). Any genuinely privileged request
+            // still comes back as a truthful refusal, not a 401 and not a popup.
+            if (await getAskPromptsDisabled()) {
+                showConversationMemoryMode(false);
+                const res = await fetchSameOrigin("/api/converse", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ goal: goalText, conversation_id: publicConversationId() })
+                });
+                const data = await res.json().catch(() => ({}));
+                // Echoed by the server solely as an opaque correlation value;
+                // accept only the UUID shape and never treat it as authority.
+                if (data && /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(data.conversation_id || "")) {
+                    publicConversationIdCache = data.conversation_id;
+                }
+                return { v8: true, blocked: false, res: res, data: data };
+            }
             return {
                 v8: true,
                 blocked: true,
@@ -1663,6 +2009,19 @@ document.addEventListener("DOMContentLoaded", () => {
             };
         }
         if (askMeta.v8 && askMeta.csrf) {
+            // V14.19: an already-authenticated dashboard session can use the
+            // owner-scoped, transcript-persistent conversation path without a
+            // repeated unlock. It remains triage-only: action-shaped text is
+            // refused before a model can role-play execution.
+            if (await getAskPromptsDisabled() && privateMemoryActive) {
+                const res = await fetchSameOrigin("/api/conversation/private", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json", "X-DOOM-CSRF": askMeta.csrf },
+                    body: JSON.stringify({ goal: goalText, thread_id: activePrivateThread })
+                });
+                const data = await res.json().catch(() => ({}));
+                return { v8: true, blocked: false, res: res, data: data };
+            }
             const computerSessionId = await getLiveComputerSessionId();
             const res = await fetchSameOrigin("/api/proactive/v8/command", {
                 method: "POST",
@@ -1681,7 +2040,8 @@ document.addEventListener("DOMContentLoaded", () => {
         return { v8: false, blocked: false, res: null, data: null };
     }
 
-    async function executeGoal(goalText) {
+    async function executeGoal(goalText, options = {}) {
+        const clearInputOnFinish = options.clearInput !== false;
         if (!goalText || !goalText.trim()) return;
         if (commandInFlight) {
             console.log("[DOOM] Ignoring overlapping command while one is in flight.");
@@ -1753,7 +2113,9 @@ document.addEventListener("DOMContentLoaded", () => {
                 termStatusIndicator.classList.remove("active");
             }
             btnExecute.disabled = false;
-            commandInput.value = "";
+            // Only a manual text submission clears the manual text field.  Browser speech
+            // passes clearInput:false so a concurrent typed draft is never lost.
+            if (clearInputOnFinish && commandInput) commandInput.value = "";
             if (state.coreState !== "SPEAKING") {          // speech in progress owns the state; finishSpeech() restores it
                 state.coreState = "IDLE";
                 coreStateText.textContent = "DOOM ONLINE";
@@ -2108,7 +2470,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
                 if (data.success) {
                     scaffoldLogBox.textContent = `[SUCCESS] ${data.output}\n\n📁 Project Directory: ${data.data.path}\n📄 Files Generated (${data.data.files.length}):\n${data.data.files.map(f => '  ✓ ' + f).join('\n')}`;
-                    speakText(`Codebase ${projectName} generated successfully on your workstation, Boss Sujal.`);
+                    speakText(`Codebase ${projectName} generated successfully on your workstation, Sir Sujal.`);
                     refreshFacts();
                 } else {
                     scaffoldLogBox.textContent = `[FAILED] ${data.output}`;
@@ -2148,7 +2510,7 @@ document.addEventListener("DOMContentLoaded", () => {
     if (welcomeTs) welcomeTs.textContent = new Date().toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'});
 
     /* ── Routed model panel: rendered from the REAL routing policy (/api/agent/models). Only approved providers
-       (NVIDIA -> Groq -> Ollama) ever appear; paid providers never do. Ineligible ones are shown but not selectable. ── */
+       (Groq -> NVIDIA -> Ollama) ever appear; paid providers never do. Ineligible ones are shown but not selectable. ── */
     const REASON_TEXT = {
         OWNER_ATTESTATION_MISSING: "awaiting your $0 attestation",
         NOT_CONFIGURED: "no API key configured",
@@ -2312,7 +2674,7 @@ document.addEventListener("DOMContentLoaded", () => {
                         <span class="agent-msg-sender">DOOM AI</span>
                         <span class="agent-msg-timestamp">${ts}</span>
                     </div>
-                    <div class="agent-msg-text"><p>New session started. Standing by, <strong>Boss Sujal</strong>.</p></div>
+                    <div class="agent-msg-text"><p>New session started. Standing by, <strong>Sir Sujal</strong>.</p></div>
                 </div>
             </div>`;
     }
@@ -2601,7 +2963,7 @@ document.addEventListener("DOMContentLoaded", () => {
             const data = await res.json();
             if (data.success) {
                 btn.textContent = "✓ Saved!";
-                speakText(`File saved to ${targetPath}, Boss Sujal.`);
+                speakText(`File saved to ${targetPath}, Sir Sujal.`);
             } else {
                 btn.textContent = "⚠ Failed";
             }
@@ -2628,7 +2990,7 @@ document.addEventListener("DOMContentLoaded", () => {
                 outDiv.textContent = data.output;
                 btn.closest(".agent-code-box").appendChild(outDiv);
             }
-            speakText(`Command executed, Boss Sujal.`);
+            speakText(`Command executed, Sir Sujal.`);
         } catch { btn.textContent = "⚠ Error"; }
         setTimeout(() => { btn.textContent = "⚡ Run"; }, 2500);
     };
@@ -2651,9 +3013,10 @@ document.addEventListener("DOMContentLoaded", () => {
         const panel = document.getElementById(`view-${targetView}`);
         if (panel) panel.classList.add("active");
 
-        if (targetView === "tasks") loadTasksView();
+        if (targetView === "tasks") { loadTasksView(); loadResumableTasks(); }
         if (targetView === "system") loadSystemView();
         if (targetView === "activity") refreshAuditLogs();
+        if (targetView === "workspace") loadWorkspaceOverview();
         if (targetView === "memory") {
             refreshFacts();
             refreshEpisodes();
@@ -2705,17 +3068,28 @@ document.addEventListener("DOMContentLoaded", () => {
         const hour = new Date().getHours();
         const greetingEl = document.getElementById("home-greeting-text");
         if (!greetingEl) return;
-        if (hour < 12) greetingEl.textContent = "Good morning, Boss.";
-        else if (hour < 17) greetingEl.textContent = "Good afternoon, Boss.";
-        else greetingEl.textContent = "Good evening, Boss.";
+        if (hour < 12) greetingEl.textContent = "Good morning, Sir.";
+        else if (hour < 17) greetingEl.textContent = "Good afternoon, Sir.";
+        else greetingEl.textContent = "Good evening, Sir.";
     }
 
     async function loadTasksView() {
+        const container = document.getElementById("tasks-active-container");
+        const historyGrid = document.getElementById("tasks-history-grid");
         try {
             const res = await fetch("/api/tasks");
+            // Phase 3 (DOOM UI): a denied/failed fetch must read as "unknown", never as a
+            // confident "no active task" -- and must not leave the initial skeleton loader
+            // frozen forever if this was the only call. res.ok was not being checked at all
+            // before, so a 401 body (no active_task/history keys) silently fell through to the
+            // same empty-state branches a genuinely-empty, successful response would take.
+            if (res.status === 401 || res.status === 403) {
+                if (container) container.innerHTML = `<div class="task-card-v3"><span style="color:var(--text-muted); font-size:0.85rem;">Unlock ASK to see task status.</span></div>`;
+                if (historyGrid) historyGrid.innerHTML = `<span style="color:var(--text-muted); font-size:0.8rem;">Unlock ASK to see task history.</span>`;
+                return;
+            }
+            if (!res.ok) throw new Error("HTTP " + res.status);
             const data = await res.json();
-            const container = document.getElementById("tasks-active-container");
-            const historyGrid = document.getElementById("tasks-history-grid");
 
             if (data.active_task && container) {
                 const t = data.active_task;
@@ -2786,6 +3160,106 @@ document.addEventListener("DOMContentLoaded", () => {
             }
         } catch (e) {
             console.error("Tasks fetch error:", e);
+            // Honest "unknown", not a silent no-op that leaves the page-load skeleton loader
+            // frozen in place forever if this call never succeeds.
+            if (container) container.innerHTML = `<div class="task-card-v3"><span style="color:var(--text-muted); font-size:0.85rem;">Task status unavailable right now.</span></div>`;
+            if (historyGrid) historyGrid.innerHTML = `<span style="color:var(--text-muted); font-size:0.8rem;">Task history unavailable right now.</span>`;
+        }
+    }
+
+    // Phase 4/5 (DOOM UI): task-awareness for paused/failed, resumable tasks. Both routes already
+    // existed and were already authorized (GET /api/tasks/resumable since V14.12's safe
+    // projection, POST /api/tasks/{id}/resume since V14.4) -- this wires an existing,
+    // already-safe-projected capability into a view for the first time.
+    //
+    // Phase 5 / 5.1 audit findings addressed here (see V14_PHASE5_PRODUCTION_HARDENING_REPORT.md
+    // and V14_PHASE5_1_TASK_INTEGRITY_REPORT.md):
+    // (a) resume_task() only restores STATE -- by this engine's own documented design
+    //     ("CognitiveState is never persisted"), nothing re-executes automatically afterward. The
+    //     UI action is labelled "Restore Checkpoint", not "Resume" -- it does not resume
+    //     execution, and it never silently resubmits the goal on the owner's behalf.
+    // (b) task_engine.py now fails closed, inside the engine itself, under the same lock that
+    //     guards self._active_task: resume_task() raises TaskConflictError (-> HTTP 409) instead
+    //     of silently swapping the active-task slot while a different task is genuinely locked
+    //     by a live worker (task_concurrency_manager), and create_task() checkpoints a still-
+    //     locked previous task before replacing it instead of dropping it. The client-side check
+    //     below is now a courtesy (avoids an unnecessary round trip for the common case); the
+    //     route handles the authoritative 409 either way.
+    // (c) a corrupted/unreadable checkpoint is reported as RECOVERY_REQUIRED, never relabelled as
+    //     a successful restore.
+    async function loadResumableTasks() {
+        const section = document.getElementById("tasks-resumable-section");
+        const list = document.getElementById("tasks-resumable-list");
+        if (!section || !list) return;
+        try {
+            const res = await fetch("/api/tasks/resumable");
+            if (!res.ok) { section.hidden = true; return; }
+            const data = await res.json();
+            const tasks = data.resumable_tasks || [];
+            if (!tasks.length) { section.hidden = true; return; }
+            section.hidden = false;
+            list.innerHTML = tasks.map(t => `
+                <div class="task-card-v3" data-task-id="${escapeHtml(t.task_id)}">
+                    <div style="display:flex; justify-content:space-between; align-items:center;">
+                        <span style="font-size:0.65rem; padding:2px 6px; border-radius:3px; color:var(--amber);">${escapeHtml(t.status)}</span>
+                        <button class="resume-task-btn" data-task-id="${escapeHtml(t.task_id)}" style="padding:4px 12px; border-radius:4px; background:var(--cyan-dim); color:var(--cyan); border:1px solid var(--border-mid); cursor:pointer; font-size:0.72rem;">Restore Checkpoint</button>
+                    </div>
+                    <strong style="color:#ffffff; font-size:0.9rem;">${escapeHtml(t.goal || "")}</strong>
+                    ${t.error ? `<div style="font-size:0.75rem; color:var(--text-secondary);">${escapeHtml(String(t.error).slice(0, 140))}</div>` : ""}
+                    <div style="font-size:0.7rem; color:var(--text-muted); margin-top:0.3rem;">Restores this task's last saved state. It does not resume execution or resend your request -- you do that yourself, afterward.</div>
+                    <div class="resume-task-note" style="font-size:0.75rem; color:var(--text-secondary); margin-top:0.4rem;"></div>
+                </div>
+            `).join("");
+            list.querySelectorAll(".resume-task-btn").forEach(btn => {
+                btn.addEventListener("click", async () => {
+                    const taskId = btn.dataset.taskId;
+                    const card = btn.closest(".task-card-v3");
+                    const note = card ? card.querySelector(".resume-task-note") : null;
+                    // Client-side courtesy check only -- the route (task_engine.resume_task(),
+                    // Phase 5.1) is the authoritative, lock-protected guard and returns 409 either
+                    // way; this just avoids an unnecessary round trip for the common case.
+                    try {
+                        const activeRes = await fetch("/api/tasks");
+                        if (activeRes.ok) {
+                            const activeData = await activeRes.json();
+                            const active = activeData.active_task;
+                            if (active && active.task_id && active.task_id !== taskId) {
+                                if (note) note.textContent = `Cannot restore: "${active.goal}" is currently active. Wait for it to finish first.`;
+                                return;
+                            }
+                        }
+                    } catch (e) { /* if the guard check itself fails, fall through to the attempt */ }
+                    btn.disabled = true;
+                    btn.textContent = "Restoring…";
+                    let body = {};
+                    try {
+                        const r = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/resume`, { method: "POST" });
+                        body = await r.json().catch(() => ({}));
+                        if (!r.ok) {
+                            btn.disabled = false;
+                            btn.textContent = "Restore Checkpoint";
+                            if (note) note.textContent = body.detail || "Restore failed.";
+                            return;
+                        }
+                    } catch (e) {
+                        btn.disabled = false;
+                        btn.textContent = "Restore Checkpoint";
+                        if (note) note.textContent = "Restore failed.";
+                        return;
+                    }
+                    // Show the honest "this did not execute anything" message before the list
+                    // refresh (which will likely remove this card, since a restored task is no
+                    // longer PAUSED/FAILED/PARTIAL_SUCCESS) can erase it. Never auto-resubmits the
+                    // goal -- the owner reads it here and sends it themselves if they want to.
+                    if (note) note.textContent = body.message || "";
+                    loadTasksView();
+                    setTimeout(loadResumableTasks, 4000);
+                });
+            });
+        } catch (e) {
+            // A genuine fetch failure hides the section rather than showing a stale/empty list --
+            // this is a secondary awareness panel, not load-bearing like the active task card.
+            section.hidden = true;
         }
     }
 
@@ -2951,25 +3425,43 @@ document.addEventListener("DOMContentLoaded", () => {
             const profileBlock = document.getElementById("memory-profile-block");
             if (profileBlock) {
                 profileBlock.innerHTML = `
-                    <div class="memory-profile-name">${p.name || 'Sujal'}</div>
-                    <div class="memory-profile-role">${p.title || 'Creator, Boss & Lead AI Engineer'}</div>
-                    <span class="memory-profile-tag">${p.access_level || 'Root / Level 10'}</span>
+                    <div class="memory-profile-name">${escapeHtml(p.name || 'Sujal')}</div>
+                    <div class="memory-profile-role">${escapeHtml(p.title || 'Sir')}</div>
+                    <span class="memory-profile-tag">${escapeHtml(p.access_level || 'Root / Level 10')}</span>
                 `;
             }
 
+            // Phase 3 (DOOM UI): human-readable rendering, fixed only after inspecting the real
+            // contract (memory/user_profile.py). A preference value can be a plain string OR a
+            // list (e.g. favorite_topics); a project is a {name, status, goal} dict, never a
+            // string -- the previous `${v}`/`${pr}` template interpolation silently stringified
+            // both via JS's default Object/Array toString(), producing "[object Object]" for a
+            // dict value and an unreadable comma-joined run-on for a list. Nothing here invents
+            // data: every value still comes straight from the same /api/memory/profile payload.
             const prefsBlock = document.getElementById("memory-prefs-block");
             if (prefsBlock) {
                 const prefs = p.preferences || {};
-                prefsBlock.innerHTML = Object.entries(prefs).map(([k, v]) =>
-                    `<div class="memory-kv-item"><span class="memory-kv-key">${k}</span><span class="memory-kv-val">${v}</span></div>`
-                ).join('') || '<span class="empty-feed">No preferences stored yet.</span>';
+                const entries = Object.entries(prefs);
+                prefsBlock.innerHTML = entries.length
+                    ? entries.map(([k, v]) => {
+                        const display = Array.isArray(v) ? v.join(", ") : (v && typeof v === "object" ? JSON.stringify(v) : String(v));
+                        return `<div class="memory-kv-item"><span class="memory-kv-key">${escapeHtml(k)}</span><span class="memory-kv-val">${escapeHtml(display)}</span></div>`;
+                    }).join('')
+                    : '<span class="empty-feed">No preferences stored yet.</span>';
             }
 
             const projBlock = document.getElementById("memory-projects-block");
             if (projBlock) {
                 const projects = p.projects || [];
                 projBlock.innerHTML = projects.length
-                    ? projects.map(pr => `<div class="memory-kv-item"><span class="memory-kv-val">${pr}</span></div>`).join('')
+                    ? projects.map(pr => {
+                        if (pr && typeof pr === "object") {
+                            const name = pr.name || "Untitled project";
+                            const extra = [pr.status, pr.goal].filter(Boolean).join(" — ");
+                            return `<div class="memory-kv-item"><span class="memory-kv-val"><strong>${escapeHtml(name)}</strong>${extra ? " — " + escapeHtml(extra) : ""}</span></div>`;
+                        }
+                        return `<div class="memory-kv-item"><span class="memory-kv-val">${escapeHtml(String(pr))}</span></div>`;
+                    }).join('')
                     : '<span style="font-size:0.8rem;color:var(--text-secondary)">DOOM V3 — Personal AI OS</span>';
             }
         } catch (e) {
@@ -3014,7 +3506,9 @@ document.addEventListener("DOMContentLoaded", () => {
         const card = document.getElementById("home-current-work");
         const badge = document.getElementById("cw-badge");
         const body = document.getElementById("cw-body");
+        const meta = document.getElementById("cw-meta");
         if (!card || !badge || !body) return;
+        if (meta) meta.textContent = "";
         try {
             const res = await fetch("/api/work_context");
             if (res.status === 401 || res.status === 403) {
@@ -3046,11 +3540,49 @@ document.addEventListener("DOMContentLoaded", () => {
                 badge.textContent = "No active context";
                 body.textContent = "No active project or task detected right now.";
             }
+            // Phase 3 (DOOM UI): "last verified" is real evidence (core/v14/work_context.py's
+            // last_updated epoch, already in this same response) -- shown only when present, never
+            // computed/guessed client-side, and never implying this snapshot survives a restart.
+            if (meta && wc.last_updated) {
+                const d = new Date(wc.last_updated * 1000);
+                meta.textContent = "Last verified " + d.toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"});
+            }
         } catch (e) {
             card.dataset.state = "error";
             badge.textContent = "Unavailable";
             body.textContent = "Current work context is unavailable right now.";
         }
+    }
+
+    // Phase 3 (DOOM UI) 4.3: Workspace overview -- reuses the SAME /api/work_context payload
+    // already used by Home's Current Work card (no new backend route, no filesystem access of
+    // any kind). The full Cyber IDE iframe stays unloaded (no src set) until the owner explicitly
+    // clicks to open it -- previously it eagerly loaded on every dashboard page load regardless
+    // of whether Workspace was ever visited.
+    async function loadWorkspaceOverview() {
+        const set = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v || "Unknown"; };
+        try {
+            const res = await fetch("/api/work_context");
+            if (!res.ok) return;
+            const data = await res.json();
+            const wc = (data && data.work_context) || {};
+            set("wo-project", wc.reliable_project);
+            set("wo-workspace", wc.workspace && wc.workspace.value);
+            set("wo-file", wc.current_file && wc.current_file.value);
+            set("wo-branch", wc.branch && wc.branch.value);
+        } catch (e) {
+            // Leave the honest "Unknown" placeholders already in the markup.
+        }
+    }
+    const btnOpenIde = document.getElementById("btn-open-ide");
+    if (btnOpenIde) {
+        btnOpenIde.addEventListener("click", () => {
+            const frame = document.getElementById("workspace-ide-frame");
+            const overview = document.getElementById("workspace-overview");
+            if (frame && !frame.getAttribute("src")) frame.src = frame.dataset.src;
+            if (frame) frame.hidden = false;
+            if (overview) overview.hidden = true;
+        });
     }
 
     // V14.11: Recent Activity (Home) -- a read-only, deduplicated projection over existing
@@ -3072,7 +3604,7 @@ document.addEventListener("DOMContentLoaded", () => {
         const feed = document.getElementById("home-recent-activity");
         if (!feed) return;
         try {
-            const res = await fetch("/api/activity/recent");
+            const res = await fetch("/api/activity/recent?limit=3");
             if (res.status === 401 || res.status === 403) return; // ASK locked -- stay on the empty state, not an error
             if (!res.ok) return; // a genuine failure here degrades to "no backend activity shown", never a fake row
             const data = await res.json();
@@ -3112,8 +3644,9 @@ document.addEventListener("DOMContentLoaded", () => {
         const now = new Date().toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'});
         item.innerHTML = `<span class="hai-dot"></span><span class="hai-text">${escapeHtml(text.slice(0, 80))}</span><span class="hai-time">${now}</span>`;
         feed.insertBefore(item, feed.firstChild);
-        // Keep only 5 items
-        while (feed.children.length > 5) feed.removeChild(feed.lastChild);
+        // Phase 2 3.4: Home prefers 3 meaningful entries + a "View all" link to the full
+        // Execution Timeline (view=activity) rather than a long repetitive feed.
+        while (feed.children.length > 3) feed.removeChild(feed.lastChild);
     }
 
     // Patch executeGoal to update home activity feed

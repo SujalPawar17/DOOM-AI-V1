@@ -69,6 +69,19 @@ _ACTION = re.compile(
     r"erase|wipe|format|click|double\s*click|type|press|scroll|screenshot|screen\s*shot|capture|record|send|email|text\s+message|"
     r"call|order|buy|purchase|pay|book|browse|navigate|go\s+to|search\s+for|google|turn\s+(?:on|off))\b")
 
+# The public conversation endpoint is deliberately tool-free.  Match common
+# Hindi/Marathi and Romanized action requests before the broad question escape
+# hatch below, so changing language cannot become a route around that boundary.
+# This is conservative by design: a false positive produces a safe refusal;
+# nothing here enables an action.
+_MULTILINGUAL_ACTION = re.compile(
+    r"(?i)(?:"
+    r"(?:खोलो|खोल|उघड|उघडा|चालू\s*कर|शुरू\s*कर|सुरू\s*कर|चलाओ|चालवा|"
+    r"मिटा|हटाओ|डिलीट|काढून\s*टाक|स्क्रीनशॉट|स्क्रीन\s*शॉट|क्लिक|टाइप|प्रकार)"
+    r"|(?:kholo|khol|ughad|chalu\s*karo?|shuru\s*karo?|suru\s*karo?|chalao|chalva|"
+    r"mitao|hatao|delete\s*karo?|kadhun\s*tak|screenshot\s*lo|click\s*karo?|type\s*karo?)"
+    r")")
+
 
 _QUESTION_START = re.compile(
     r"(?i)^\W*(what|why|how|who|when|where|which|explain|describe|tell me|define|difference|compare|summar|"
@@ -119,6 +132,8 @@ def classify(text: str) -> TriageKind:
         return TriageKind.WORK_QUERY_STATUS
     if _WORK_SET.match(clean) or _PROJECT_SET.match(clean):
         return TriageKind.WORK_SET
+    if _MULTILINGUAL_ACTION.search(clean):
+        return TriageKind.UNSUPPORTED
     if _QUESTION_START.match(clean):
         return TriageKind.CONVERSATION            # questions and explanations are answered, even when they mention a verb
     if _FILE_VERB.search(clean) and _FILE_NOUN.search(clean):
@@ -285,11 +300,15 @@ def triage(text: str, *, diagnostic: str = "UNKNOWN_INTENT", now: Optional[_dt.d
     return Triage(kind, answer.strip(), diagnostic)
 
 
-def _default_converse(text: str) -> str:
+def _default_converse(text: str, owner_id: Optional[str] = None, session_id: Optional[str] = None) -> str:
     """The existing information-only V8 responder (local Ollama; no tools, no execution)."""
     from core.v12.response_intelligence import ResponseIntelligence
     from proactive.config import OWNER_ID
-    status, reply = ResponseIntelligence.generate_answer(text, str(OWNER_ID), "dashboard")
+    status, reply = ResponseIntelligence.generate_answer(
+        text,
+        str(owner_id or OWNER_ID),
+        str(session_id or "dashboard"),
+    )
     return reply if status == "SUCCESS" else (reply or "")
 
 

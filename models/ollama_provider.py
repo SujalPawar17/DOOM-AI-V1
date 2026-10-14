@@ -18,8 +18,14 @@ class OllamaProvider(BaseLLMProvider):
     tool_calling = False  # Ollama /api/generate does not support tool calling
     multimodal = False
 
-    def __init__(self, model: str = "llama3", base_url: str = "http://localhost:11434"):
-        self.model = model
+    def __init__(self, model: Optional[str] = None, base_url: str = "http://localhost:11434"):
+        # Perf audit (laptop hardware, i5-8350U/16GB, no GPU): cold-loading an 8B model from disk
+        # measured ~28s on its own (out of ~35s total for one response) and left well under 2GB
+        # RAM free -- the direct cause of observed LOCAL_MODEL_TIMEOUT under real RAM pressure.
+        # core/v14/provider_policy.py already anticipated an OLLAMA_MODEL env var (state_for()'s
+        # env_model map) for exactly this; this constructor simply completes that existing,
+        # previously-unwired convention instead of inventing a new one.
+        self.model = model or os.getenv("OLLAMA_MODEL", "llama3")
         self.base_url = base_url
         self._enabled = True
 
@@ -64,8 +70,18 @@ class OllamaProvider(BaseLLMProvider):
             "prompt": full_prompt,
             "stream": False,
             "options": options,
+            # Perf audit: Ollama's own server-side default unloads an idle model after 5 minutes,
+            # so any gap longer than that between DOOM commands pays the full cold-load cost again.
+            # 20 minutes comfortably covers a normal back-and-forth session; the smaller default
+            # model (see __init__) also makes keeping it resident far cheaper on 16GB of RAM.
+            "keep_alive": "20m",
         }
-        timeout = kwargs.get("timeout", 30)
+        # Perf audit: no caller passes timeout= today (orchestration/conversation/respond.py's
+        # real production path sets its own 50s explicitly; this fallback only matters for a
+        # caller that doesn't). Raised from 30 -> 60 because a measured cold load alone took ~28s
+        # under good conditions on this reference hardware (i5-8350U, no GPU) -- 30s left almost
+        # no margin for a larger prompt or any added RAM pressure. Still bounded, not indefinite.
+        timeout = kwargs.get("timeout", 60)
         try:
             timeout_s = float(timeout)
         except (TypeError, ValueError):

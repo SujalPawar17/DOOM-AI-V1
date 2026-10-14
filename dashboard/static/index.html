@@ -7,7 +7,7 @@
     <meta name="description" content="DOOM V3 — Autonomous Personal AI Operating System by Sujal">
     <meta name="color-scheme" content="dark">
     <meta name="theme-color" content="#030706">
-    <link rel="stylesheet" href="/css/style.css?v=4.0">
+    <link rel="stylesheet" href="/css/style.css?v=14.19.0">
     <link rel="stylesheet" href="/css/doom-theme.css?v=1.0">
     <style>
         :root { --bg-void: #030706; --text-primary: #E8F2EC; }
@@ -57,31 +57,31 @@
 
             <!-- Primary Navigation -->
             <nav class="primary-nav" id="primary-nav" role="navigation">
-                <button class="nav-btn active" data-view="home" id="nav-home" aria-label="Home">
+                <button class="nav-btn active" data-view="home" id="nav-home" aria-label="Home" title="Home">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 9l9-7 9 7v11a2 2 0 01-2 2H5a2 2 0 01-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/></svg>
                     <span>Home</span>
                 </button>
-                <button class="nav-btn" data-view="chat" id="nav-chat" aria-label="Chat">
+                <button class="nav-btn" data-view="chat" id="nav-chat" aria-label="Chat" title="Chat">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a2 2 0 01-2 2H7l-4 4V5a2 2 0 012-2h14a2 2 0 012 2z"/></svg>
                     <span>Chat</span>
                 </button>
-                <button class="nav-btn" data-view="tasks" id="nav-tasks" aria-label="Tasks">
+                <button class="nav-btn" data-view="tasks" id="nav-tasks" aria-label="Tasks" title="Tasks">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="9 11 12 14 22 4"/><path d="M21 12v7a2 2 0 01-2 2H5a2 2 0 01-2-2V5a2 2 0 012-2h11"/></svg>
                     <span>Tasks</span>
                 </button>
-                <button class="nav-btn" data-view="memory" id="nav-memory" aria-label="Memory">
+                <button class="nav-btn" data-view="memory" id="nav-memory" aria-label="Memory" title="Memory">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 16V8a2 2 0 00-1-1.73l-7-4a2 2 0 00-2 0l-7 4A2 2 0 003 8v8a2 2 0 001 1.73l7 4a2 2 0 002 0l7-4A2 2 0 0021 16z"/></svg>
                     <span>Memory</span>
                 </button>
-                <button class="nav-btn" data-view="workspace" id="nav-workspace" aria-label="Workspace">
+                <button class="nav-btn" data-view="workspace" id="nav-workspace" aria-label="Workspace" title="Workspace">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
                     <span>Workspace</span>
                 </button>
-                <button class="nav-btn" data-view="activity" id="nav-activity" aria-label="Activity">
+                <button class="nav-btn" data-view="activity" id="nav-activity" aria-label="Activity" title="Activity">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
                     <span>Activity</span>
                 </button>
-                <button class="nav-btn" data-view="system" id="nav-system" aria-label="System">
+                <button class="nav-btn" data-view="system" id="nav-system" aria-label="System" title="System">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.07 4.93a10 10 0 010 14.14M4.93 4.93a10 10 0 000 14.14"/></svg>
                     <span>System</span>
                 </button>
@@ -107,16 +107,27 @@
             </div>
         </header>
 
-        <!-- Telemetry bar (V-UI): mirrors existing status elements; status words only, never secrets -->
+        <!-- Telemetry bar (V-UI, Phase 2 3.6): only genuinely important status stays always-visible
+             (link, model, voice out, mic in, alerts). Everything else that used to sit here
+             unconditionally (cognitive core word, ASK identity, uptime, system health) moved into
+             the Diagnostics disclosure below -- same elements, same IDs, same mirroring logic in
+             doom-ui.js; only their visibility default changed. Status words only, never secrets. -->
         <div class="doom-telemetry" id="doom-telemetry" role="status" aria-label="DOOM telemetry">
             <span class="tm-chip" id="tm-link" data-tone="ok"><span class="tm-led" aria-hidden="true"></span><span class="tm-key">LINK</span><span class="tm-val" id="tm-link-val">ONLINE</span></span>
-            <span class="tm-chip" id="tm-core" data-tone="ok"><span class="tm-led" aria-hidden="true"></span><span class="tm-key">COGNITIVE CORE</span><span class="tm-val" id="tm-core-val">IDLE</span></span>
+            <span class="tm-chip" id="tm-model" data-tone="ok"><span class="tm-led" aria-hidden="true"></span><span class="tm-key">MODEL</span><span class="tm-val" id="tm-model-val">—</span></span>
             <span class="tm-chip" id="tm-voice" data-tone="ok"><span class="tm-led" aria-hidden="true"></span><span class="tm-key">VOICE OUT</span><span class="tm-val" id="tm-voice-val">ON</span></span>
             <span class="tm-chip" id="tm-listen" data-tone="ok"><span class="tm-led" aria-hidden="true"></span><span class="tm-key">MIC IN</span><span class="tm-val" id="tm-listen-val">ON</span></span>
-            <span class="tm-chip" id="tm-identity" data-tone="warn"><span class="tm-led" aria-hidden="true"></span><span class="tm-key">IDENTITY</span><span class="tm-val" id="tm-identity-val">ASK LOCKED</span></span>
-            <span class="tm-chip" id="tm-model" data-tone="ok"><span class="tm-led" aria-hidden="true"></span><span class="tm-key">MODEL</span><span class="tm-val" id="tm-model-val">—</span></span>
+            <span class="tm-chip" id="tm-alerts" data-tone="ok"><span class="tm-led" aria-hidden="true"></span><span class="tm-key">ALERTS</span><span class="tm-val" id="tm-alerts-val">CLEAR</span></span>
             <span class="tm-spacer" aria-hidden="true"></span>
-            <span class="tm-chip tm-chip-quiet" id="tm-health"><span class="tm-key">SYS</span><span class="tm-val" id="tm-health-val">--</span></span>
+            <details class="tm-diagnostics" id="tm-diagnostics">
+                <summary class="tm-diagnostics-summary">Diagnostics</summary>
+                <div class="tm-diagnostics-body">
+                    <span class="tm-chip" id="tm-core" data-tone="ok"><span class="tm-led" aria-hidden="true"></span><span class="tm-key">COGNITIVE CORE</span><span class="tm-val" id="tm-core-val">IDLE</span></span>
+                    <span class="tm-chip" id="tm-identity" data-tone="warn"><span class="tm-led" aria-hidden="true"></span><span class="tm-key">IDENTITY</span><span class="tm-val" id="tm-identity-val">ASK LOCKED</span></span>
+                    <span class="tm-chip tm-chip-quiet" id="tm-uptime"><span class="tm-key">UP</span><span class="tm-val" id="tm-uptime-val">--</span></span>
+                    <span class="tm-chip tm-chip-quiet" id="tm-health"><span class="tm-key">SYS</span><span class="tm-val" id="tm-health-val">--</span></span>
+                </div>
+            </details>
         </div>
 
         <!-- ═══════════════════════════════════════════
@@ -128,208 +139,260 @@
                  VIEW: HOME
             ───────────────────────────────────── -->
             <section class="view-panel active" id="view-home">
-                <div class="home-layout">
+                <div class="home-grid">
 
-                    <!-- Greeting -->
-                    <div class="home-greeting">
-                        <div class="greeting-eyebrow" aria-hidden="true"><span class="ge-rule"></span>COMMAND INTERFACE<span class="ge-rule"></span></div>
-                        <h2 class="greeting-title" id="home-greeting-text">Good afternoon, Boss.</h2>
-                        <p class="greeting-sub" id="home-sub-greeting">DOOM Personal AI OS — Standing by</p>
-                    </div>
-
-                    <!-- Current Work (V14.10): canonical Work Context, GET /api/work_context. Never shows
-                         a project/task that isn't backed by real evidence -- an idle/unknown state is shown
-                         instead of a guess. -->
-                    <div class="current-work-card" id="home-current-work" data-state="loading">
-                        <div class="cw-header">
-                            <span class="cw-label">Current Work</span>
-                            <span class="cw-badge" id="cw-badge">Checking…</span>
+                    <!-- ───────────── LEFT: Current Focus rail (collapsible, Phase 2 3.3) ───────────── -->
+                    <aside class="home-col home-col-left" aria-label="Current work and tasks">
+                        <div class="rail-head">
+                            <span class="rail-title">Current Focus</span>
+                            <button type="button" class="rail-toggle" id="rail-toggle-left" aria-expanded="true" aria-controls="rail-body-left" title="Collapse">
+                                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="15 18 9 12 15 6"/></svg>
+                            </button>
                         </div>
-                        <div class="cw-body" id="cw-body">Checking current project and task…</div>
-                    </div>
-
-                    <!-- Orb -->
-                    <div class="orb-stage" id="orb-stage">
-                        <div class="orb-container" id="orb-container">
-                            <!-- DOOM Core (V-UI): static SVG layers, each rotated by a compositor-only CSS transform -->
-                            <div class="doom-core" aria-hidden="true">
-                                <svg class="dc-layer dc-bezel" viewBox="0 0 280 280" aria-hidden="true" focusable="false">
-                                    <circle cx="140" cy="140" r="134" class="dc-metal" stroke-width="6"/>
-                                    <circle cx="140" cy="140" r="137.5" class="dc-edge" stroke-width="1"/>
-                                    <circle cx="140" cy="140" r="130.5" class="dc-edge" stroke-width="1"/>
-                                </svg>
-                                <svg class="dc-layer dc-ticks" viewBox="0 0 280 280" aria-hidden="true" focusable="false">
-                                    <circle cx="140" cy="140" r="124" class="dc-tick" stroke-width="5" stroke-dasharray="1.6 11.38"/>
-                                    <circle cx="140" cy="140" r="124" class="dc-tick-major" stroke-width="8" stroke-dasharray="2.4 62.5"/>
-                                </svg>
-                                <svg class="dc-layer dc-arcane" viewBox="0 0 280 280" aria-hidden="true" focusable="false">
-                                    <circle cx="140" cy="140" r="92" class="dc-thin"/>
-                                    <path class="dc-thin" d="M140 48 L219.7 186 L60.3 186 Z"/>
-                                    <path class="dc-thin" d="M140 232 L60.3 94 L219.7 94 Z"/>
-                                    <circle cx="140" cy="48" r="3" class="dc-node"/>
-                                    <circle cx="219.7" cy="186" r="3" class="dc-node"/>
-                                    <circle cx="60.3" cy="186" r="3" class="dc-node"/>
-                                </svg>
-                                <svg class="dc-layer dc-inner" viewBox="0 0 280 280" aria-hidden="true" focusable="false">
-                                    <circle cx="140" cy="140" r="70" class="dc-metal" stroke-width="3"/>
-                                    <circle cx="140" cy="140" r="70" class="dc-seg-lit" stroke-width="1.2" stroke-dasharray="8 14"/>
-                                </svg>
+                        <div class="rail-body" id="rail-body-left">
+                            <!-- Current Work (V14.10): canonical Work Context, GET /api/work_context. Never shows
+                                 a project/task that isn't backed by real evidence -- an idle/unknown state is shown
+                                 instead of a guess. -->
+                            <div class="current-work-card" id="home-current-work" data-state="loading">
+                                <div class="cw-header">
+                                    <span class="cw-label">Current Work</span>
+                                    <span class="cw-badge" id="cw-badge">Checking…</span>
+                                </div>
+                                <div class="cw-body" id="cw-body">Checking current project and task…</div>
+                                <div class="cw-meta" id="cw-meta"></div>
                             </div>
-                            <div class="orb-ring orb-ring-outer"></div>
-                            <div class="orb-ring orb-ring-mid"></div>
-                            <div class="orb-ring orb-ring-inner"></div>
-                            <canvas id="coreCanvas" width="280" height="280" class="orb-canvas" aria-hidden="true"></canvas>
-                            <div class="orb-labels">
-                                <div class="orb-state-label" id="core-state-text">DOOM ONLINE</div>
-                                <div class="orb-state-sub" id="core-sub-text">Awaiting command</div>
+
+                            <!-- Active Task Card (conditionally shown; live via /ws/telemetry active_task) -->
+                            <div class="active-task-card" id="home-active-task-card" style="display:none">
+                                <div class="atc-header">
+                                    <div class="atc-tag">
+                                        <span class="atc-dot"></span>
+                                        <span>Active Task</span>
+                                    </div>
+                                    <span class="atc-pct" id="home-task-pct">0%</span>
+                                </div>
+                                <div class="atc-goal" id="home-task-goal">Initializing...</div>
+                                <div class="atc-progress-track">
+                                    <div class="atc-progress-fill" id="home-task-progress-fill" style="width:0%"></div>
+                                </div>
+                                <ul class="atc-steps" id="home-task-steps-checklist"></ul>
                             </div>
                         </div>
-                    </div>
+                    </aside>
 
-                    <!-- Command Input -->
-                    <div class="command-zone" id="command-zone">
-                        <form class="command-form" id="command-form" onsubmit="return false;">
-                            <div class="command-input-wrap" id="command-input-wrap">
-                                <button type="button" class="cmd-mic-btn" id="btn-mic" aria-label="Voice input" title="Speak to DOOM">
-                                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 1a3 3 0 00-3 3v8a3 3 0 006 0V4a3 3 0 00-3-3z"/><path d="M19 10v2a7 7 0 01-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg>
-                                </button>
-                                <span class="doom-voice-wave" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>
-                                <span class="cmd-prompt" aria-hidden="true">&gt;</span>
-                                <input
-                                    type="text"
-                                    id="command-input"
-                                    class="command-input"
-                                    placeholder="Ask DOOM anything..."
-                                    autocomplete="off"
-                                    aria-label="Command input"
-                                >
-                                <button type="submit" class="cmd-execute-btn" id="btn-execute" aria-label="Execute command">
-                                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
-                                    <span id="btn-execute-label">Send</span>
-                                </button>
+                    <!-- ───────────── CENTER: DOOM core + conversation ───────────── -->
+                    <div class="home-col home-col-center">
+
+                        <!-- Greeting -->
+                        <div class="home-greeting">
+                            <div class="greeting-eyebrow" aria-hidden="true"><span class="ge-rule"></span>COMMAND INTERFACE<span class="ge-rule"></span></div>
+                            <h2 class="greeting-title" id="home-greeting-text">Good afternoon, Sir.</h2>
+                            <p class="greeting-sub" id="home-sub-greeting">DOOM Personal AI OS — Standing by</p>
+                        </div>
+
+                        <!-- Orb -->
+                        <div class="orb-stage" id="orb-stage">
+                            <div class="orb-container" id="orb-container">
+                                <!-- DOOM Core (V-UI): static SVG layers, each rotated by a compositor-only CSS transform -->
+                                <div class="doom-core" aria-hidden="true">
+                                    <svg class="dc-layer dc-bezel" viewBox="0 0 280 280" aria-hidden="true" focusable="false">
+                                        <circle cx="140" cy="140" r="134" class="dc-metal" stroke-width="6"/>
+                                        <circle cx="140" cy="140" r="137.5" class="dc-edge" stroke-width="1"/>
+                                        <circle cx="140" cy="140" r="130.5" class="dc-edge" stroke-width="1"/>
+                                    </svg>
+                                    <svg class="dc-layer dc-ticks" viewBox="0 0 280 280" aria-hidden="true" focusable="false">
+                                        <circle cx="140" cy="140" r="124" class="dc-tick" stroke-width="5" stroke-dasharray="1.6 11.38"/>
+                                        <circle cx="140" cy="140" r="124" class="dc-tick-major" stroke-width="8" stroke-dasharray="2.4 62.5"/>
+                                    </svg>
+                                    <svg class="dc-layer dc-arcane" viewBox="0 0 280 280" aria-hidden="true" focusable="false">
+                                        <circle cx="140" cy="140" r="92" class="dc-thin"/>
+                                        <path class="dc-thin" d="M140 48 L219.7 186 L60.3 186 Z"/>
+                                        <path class="dc-thin" d="M140 232 L60.3 94 L219.7 94 Z"/>
+                                        <circle cx="140" cy="48" r="3" class="dc-node"/>
+                                        <circle cx="219.7" cy="186" r="3" class="dc-node"/>
+                                        <circle cx="60.3" cy="186" r="3" class="dc-node"/>
+                                    </svg>
+                                    <svg class="dc-layer dc-inner" viewBox="0 0 280 280" aria-hidden="true" focusable="false">
+                                        <circle cx="140" cy="140" r="70" class="dc-metal" stroke-width="3"/>
+                                        <circle cx="140" cy="140" r="70" class="dc-seg-lit" stroke-width="1.2" stroke-dasharray="8 14"/>
+                                    </svg>
+                                </div>
+                                <div class="orb-ring orb-ring-outer"></div>
+                                <div class="orb-ring orb-ring-mid"></div>
+                                <div class="orb-ring orb-ring-inner"></div>
+                                <canvas id="coreCanvas" width="280" height="280" class="orb-canvas" aria-hidden="true"></canvas>
+                                <div class="orb-labels">
+                                    <div class="orb-state-label" id="core-state-text">DOOM ONLINE</div>
+                                    <div class="orb-state-sub" id="core-sub-text">Awaiting command</div>
+                                </div>
                             </div>
-                        </form>
+                        </div>
 
-                        <div class="v8-ask-session" id="v8-ask-session">
-                            <span class="v8-cs-label">ASK session</span>
-                            <span class="v8-cs-status" id="v8-ask-status">required</span>
-                            <form class="v8-ask-unlock-form" id="v8-ask-unlock-form">
-                                <input
-                                    type="password"
-                                    id="v8-ask-unlock"
-                                    class="v8-ask-unlock-input"
-                                    placeholder="ASK unlock secret"
-                                    autocomplete="off"
-                                    aria-label="ASK unlock secret"
-                                >
-                                <button type="submit" class="v8-cs-start" id="v8-ask-unlock-btn">Unlock ASK</button>
+                        <!-- Command Input -->
+                        <div class="command-zone" id="command-zone">
+                            <form class="command-form" id="command-form" onsubmit="return false;">
+                                <div class="command-input-wrap" id="command-input-wrap">
+                                    <button type="button" class="cmd-mic-btn" id="btn-mic" aria-label="Voice input" title="Speak to DOOM">
+                                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 1a3 3 0 00-3 3v8a3 3 0 006 0V4a3 3 0 00-3-3z"/><path d="M19 10v2a7 7 0 01-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg>
+                                    </button>
+                                    <span class="doom-voice-wave" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>
+                                    <span class="cmd-prompt" aria-hidden="true">&gt;</span>
+                                    <input
+                                        type="text"
+                                        id="command-input"
+                                        class="command-input"
+                                        placeholder="Ask DOOM anything..."
+                                        autocomplete="off"
+                                        aria-label="Command input"
+                                    >
+                                    <span class="conversation-memory-status" id="conversation-memory-status" role="status">Checking chat mode…</span>
+                                    <button type="submit" class="cmd-execute-btn" id="btn-execute" aria-label="Execute command">
+                                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
+                                        <span id="btn-execute-label">Send</span>
+                                    </button>
+                                </div>
                             </form>
-                        </div>
+                            <label class="voice-language-control" for="voice-language">
+                                <span>VOICE LANGUAGE</span>
+                                <select id="voice-language" aria-label="Voice recognition language">
+                                    <option value="auto">Auto-detect</option>
+                                    <option value="en">English</option>
+                                    <option value="hi">Hindi</option>
+                                    <option value="mr">Marathi</option>
+                                </select>
+                            </label>
 
-                        <div class="v8-computer-session" id="v8-computer-session">
-                            <span class="v8-cs-label">V7 computer session</span>
-                            <span class="v8-cs-status" id="v8-cs-status">none</span>
-                            <button type="button" class="v8-cs-start" id="v8-cs-start">Start computer session</button>
-                            <button type="button" class="v8-cs-stop" id="v8-cs-stop" hidden>Stop</button>
-                            <div class="v8-cs-bind" id="v8-cs-bind" hidden>
-                                <div class="v8-cs-bind-label">Select target window</div>
-                                <select class="v8-cs-candidates" id="v8-cs-candidates" size="6"></select>
-                                <button type="button" class="v8-cs-bind-btn" id="v8-cs-bind-btn">Bind selected window</button>
-                                <span class="v8-cs-bind-status" id="v8-cs-bind-status"></span>
+                            <!-- Compact, always-present status line. The actual unlock form lives in
+                                 #ask-unlock-panel (below, outside the normal flow) and is presented
+                                 only while authentication is actually required -- see doom-ui.js. -->
+                            <div class="v8-ask-session" id="v8-ask-session">
+                                <span class="v8-cs-label">ASK session</span>
+                                <span class="v8-cs-status" id="v8-ask-status">checking</span>
+                                <button type="button" class="v8-cs-start" id="btn-ask-unlock-open" hidden>Unlock</button>
+                            </div>
+
+                            <div class="v8-ask-approval" id="v8-ask-approval" hidden>
+                                <div class="v8-ask-title">DOOM wants to perform this one action</div>
+                                <div class="v8-ask-body" id="v8-ask-body"></div>
+                                <div class="v8-ask-note">This approval applies only to this exact action. It is not general computer access.</div>
+                                <div class="v8-ask-actions">
+                                    <button type="button" class="v8-ask-approve" id="v8-ask-approve">Approve this action</button>
+                                    <button type="button" class="v8-ask-cancel" id="v8-ask-cancel">Cancel</button>
+                                </div>
+                            </div>
+
+                            <!-- Quick Actions -->
+                            <div class="quick-actions">
+                                <span class="quick-label">Quick:</span>
+                                <button class="quick-chip" data-cmd="Who am I?">Who am I?</button>
+                                <button class="quick-chip" data-cmd="Daily briefing" data-mode="briefing">Briefing</button>
+                                <button class="quick-chip" data-cmd="Standup report" data-mode="standup">Standup</button>
+                                <button class="quick-chip" data-cmd="System status">System</button>
+                                <button class="quick-chip" data-cmd="Take screenshot">Screenshot</button>
                             </div>
                         </div>
 
-                        <div class="v8-ask-approval" id="v8-ask-approval" hidden>
-                            <div class="v8-ask-title">DOOM wants to perform this one action</div>
-                            <div class="v8-ask-body" id="v8-ask-body"></div>
-                            <div class="v8-ask-note">This approval applies only to this exact action. It is not general computer access.</div>
-                            <div class="v8-ask-actions">
-                                <button type="button" class="v8-ask-approve" id="v8-ask-approve">Approve this action</button>
-                                <button type="button" class="v8-ask-cancel" id="v8-ask-cancel">Cancel</button>
+                        <!-- Response Area -->
+                        <div class="response-card" id="response-box">
+                            <div class="response-card-header">
+                                <div class="response-card-title">
+                                    <span class="rc-pulse" id="term-status-indicator"></span>
+                                    <span>DOOM Intelligence</span>
+                                </div>
+                                <span class="response-meta" id="response-meta">Ready</span>
+                            </div>
+                            <div class="response-body" id="response-content">
+                                Standing by, Sir. Give me a command or ask a question.
                             </div>
                         </div>
 
-                        <!-- V14.3.2: pending canonical approvals (dashboard is the only approving channel) -->
-                        <section class="v143-approvals" id="v143-approvals" hidden aria-labelledby="v143-approvals-title">
-                            <div class="v143-head">
-                                <span class="v143-title" id="v143-approvals-title">Pending approvals</span>
-                                <span class="v143-count" id="v143-count"></span>
-                            </div>
-                            <div class="v143-status" id="v143-status" role="status" aria-live="polite"></div>
-                            <ul class="v143-list" id="v143-list"></ul>
+                        <section class="response-history" id="response-history" hidden aria-label="Recent responses">
+                            <div class="rh-title">Recent responses</div>
+                            <ul class="rh-list" id="response-history-list"></ul>
                         </section>
-
-                        <!-- V14.7.2: Cognitive OS status + pending OS plan approvals (shown only while the OS is enabled) -->
-                        <section class="v143-approvals" id="v147-os" hidden aria-labelledby="v147-os-title">
-                            <div class="v143-head">
-                                <span class="v143-title" id="v147-os-title">Cognitive OS</span>
-                                <span class="v143-count" id="v147-count"></span>
+                        <section class="conversation-library" id="conversation-library" hidden aria-label="Private conversation memory">
+                            <div class="cl-head"><span>Private conversation memory</span><button type="button" id="cl-refresh">Refresh</button></div>
+                            <div class="cl-controls">
+                                <label>Thread <select id="cl-thread"><option value="default">Default</option></select></label>
+                                <button type="button" id="cl-new-thread">New thread</button>
+                                <input id="cl-search" type="search" maxlength="120" placeholder="Search this thread">
+                                <button type="button" id="cl-search-btn">Search</button>
                             </div>
-                            <div class="v143-meta" id="v147-summary" role="status"></div>
-                            <div class="v143-status" id="v147-status" role="status" aria-live="polite"></div>
-                            <ul class="v143-list" id="v147-list"></ul>
+                            <div class="cl-status" id="cl-status" role="status"></div>
+                            <ul class="cl-list" id="cl-history"></ul>
+                            <div class="cl-facts-title">Saved facts</div>
+                            <div class="cl-controls">
+                                <input id="cl-save-fact" type="text" maxlength="280" placeholder="Explicit fact to save">
+                                <button type="button" id="cl-save-fact-btn">Save fact</button>
+                            </div>
+                            <ul class="cl-list" id="cl-facts"></ul>
+                            <div class="cl-facts-title">Owner timezone</div>
+                            <div class="cl-controls">
+                                <input id="cl-timezone" type="text" maxlength="64" placeholder="IANA timezone, e.g. Asia/Kolkata">
+                                <button type="button" id="cl-timezone-save">Save timezone</button>
+                            </div>
+                            <div class="cl-facts-title">Local reminders</div>
+                            <div class="cl-controls">
+                                <input id="cl-reminder-title" type="text" maxlength="280" placeholder="Reminder text">
+                                <input id="cl-reminder-due" type="datetime-local">
+                                <button type="button" id="cl-reminder-create">Create reminder</button>
+                            </div>
+                            <ul class="cl-list" id="cl-reminders"></ul>
+                            <button type="button" class="cl-danger" id="cl-delete-thread">Delete selected conversation</button>
                         </section>
-
-                        <!-- Quick Actions -->
-                        <div class="quick-actions">
-                            <span class="quick-label">Quick:</span>
-                            <button class="quick-chip" data-cmd="Who am I?">Who am I?</button>
-                            <button class="quick-chip" data-cmd="Daily briefing" data-mode="briefing">Briefing</button>
-                            <button class="quick-chip" data-cmd="Standup report" data-mode="standup">Standup</button>
-                            <button class="quick-chip" data-cmd="System status">System</button>
-                            <button class="quick-chip" data-cmd="Take screenshot">Screenshot</button>
-                        </div>
                     </div>
 
-                    <!-- Active Task Card (conditionally shown) -->
-                    <div class="active-task-card" id="home-active-task-card" style="display:none">
-                        <div class="atc-header">
-                            <div class="atc-tag">
-                                <span class="atc-dot"></span>
-                                <span>Active Task</span>
+                    <!-- ───────────── RIGHT: Awareness rail (collapsible, Phase 2 3.4) ───────────── -->
+                    <aside class="home-col home-col-right" aria-label="Notifications and recent activity">
+                        <div class="rail-head">
+                            <span class="rail-title">Awareness</span>
+                            <button type="button" class="rail-toggle" id="rail-toggle-right" aria-expanded="true" aria-controls="rail-body-right" title="Collapse">
+                                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="9 18 15 12 9 6"/></svg>
+                            </button>
+                        </div>
+                        <div class="rail-body" id="rail-body-right">
+                            <!-- V14.3.2: pending canonical approvals (dashboard is the only approving channel) -->
+                            <section class="v143-approvals" id="v143-approvals" hidden aria-labelledby="v143-approvals-title">
+                                <div class="v143-head">
+                                    <span class="v143-title" id="v143-approvals-title">Pending approvals</span>
+                                    <span class="v143-count" id="v143-count"></span>
+                                </div>
+                                <div class="v143-status" id="v143-status" role="status" aria-live="polite"></div>
+                                <ul class="v143-list" id="v143-list"></ul>
+                            </section>
+
+                            <!-- V14.7.2: Cognitive OS status + pending OS plan approvals (shown only while the OS is enabled) -->
+                            <section class="v143-approvals" id="v147-os" hidden aria-labelledby="v147-os-title">
+                                <div class="v143-head">
+                                    <span class="v143-title" id="v147-os-title">Cognitive OS</span>
+                                    <span class="v143-count" id="v147-count"></span>
+                                </div>
+                                <div class="v143-meta" id="v147-summary" role="status"></div>
+                                <div class="v143-status" id="v147-status" role="status" aria-live="polite"></div>
+                                <ul class="v143-list" id="v147-list"></ul>
+                            </section>
+
+                            <!-- Recent Activity (Phase 2 3.4: capped to 3 meaningful entries + a link to
+                                 the full Execution Timeline, instead of a long repetitive feed). -->
+                            <div class="home-activity-section">
+                                <div class="section-label-row">
+                                    <span class="section-label">Recent Activity</span>
+                                    <button type="button" class="section-link" data-view="activity">View all</button>
+                                </div>
+                                <div class="home-activity-feed" id="home-recent-activity">
+                                    <div class="home-activity-empty" id="home-activity-empty">No recent activity yet. Commands you run will appear here.</div>
+                                </div>
                             </div>
-                            <span class="atc-pct" id="home-task-pct">0%</span>
                         </div>
-                        <div class="atc-goal" id="home-task-goal">Initializing...</div>
-                        <div class="atc-progress-track">
-                            <div class="atc-progress-fill" id="home-task-progress-fill" style="width:0%"></div>
-                        </div>
-                        <ul class="atc-steps" id="home-task-steps-checklist"></ul>
-                    </div>
+                    </aside>
 
-                    <!-- Response Area -->
-                    <div class="response-card" id="response-box">
-                        <div class="response-card-header">
-                            <div class="response-card-title">
-                                <span class="rc-pulse" id="term-status-indicator"></span>
-                                <span>DOOM Intelligence</span>
-                            </div>
-                            <span class="response-meta" id="response-meta">Ready</span>
-                        </div>
-                        <div class="response-body" id="response-content">
-                            Standing by, Boss. Give me a command or ask a question.
-                        </div>
-                    </div>
+                </div>
 
-                    <section class="response-history" id="response-history" hidden aria-label="Recent responses">
-                        <div class="rh-title">Recent responses</div>
-                        <ul class="rh-list" id="response-history-list"></ul>
-                    </section>
-
-                    <!-- Recent Activity -->
-                    <div class="home-activity-section">
-                        <div class="section-label">Recent Activity</div>
-                        <div class="home-activity-feed" id="home-recent-activity">
-                            <div class="home-activity-empty" id="home-activity-empty">No recent activity yet. Commands you run will appear here.</div>
-                        </div>
-                    </div>
-
-                    <!-- System Health Pill -->
-                    <div class="health-pill" id="home-system-health">
-                        <span class="health-pill-dot"></span>
-                        <span id="home-health-text">System healthy — CPU: 0% · RAM: 0%</span>
-                    </div>
-
+                <!-- Secondary diagnostics: kept in the DOM (doom-ui.js mirrors this into the telemetry
+                     bar's SYS chip), de-emphasized rather than removed. -->
+                <div class="health-pill home-health-secondary" id="home-system-health">
+                    <span class="health-pill-dot"></span>
+                    <span id="home-health-text">System healthy — CPU: 0% · RAM: 0%</span>
                 </div>
             </section>
 
@@ -366,7 +429,7 @@
                                         <span class="msg-time" id="welcome-ts"></span>
                                     </div>
                                     <div class="msg-text">
-                                        Greetings, <strong>Boss Sujal</strong>. I am online and ready — research, coding, automation, or reasoning. What shall we build?
+                                        Greetings, <strong>Sir Sujal</strong>. I am online and ready — research, coding, automation, or reasoning. What shall we build?
                                     </div>
                                 </div>
                             </div>
@@ -460,6 +523,18 @@
                         </div>
                     </div>
 
+                    <!-- Phase 4/5.1 (DOOM UI): surfaces an already-existing, already-authorized backend
+                         capability (GET /api/tasks/resumable + POST /api/tasks/{id}/resume, both
+                         live since V14.4/V14.12) that was never wired into any frontend view --
+                         task-awareness for paused/failed tasks, not a new capability. Hidden
+                         entirely when there is genuinely nothing resumable. Labelled "Restorable"
+                         (not "Resumable") because the action only restores a checkpoint -- it
+                         never resumes execution or resubmits the goal on its own. -->
+                    <div id="tasks-resumable-section" hidden>
+                        <div class="tasks-section-label" style="margin-top:2rem">Restorable Tasks</div>
+                        <div class="tasks-history-list" id="tasks-resumable-list"></div>
+                    </div>
+
                     <div class="tasks-section-label" style="margin-top:2rem">History</div>
                     <div class="tasks-history-list" id="tasks-history-grid"></div>
                 </div>
@@ -550,14 +625,29 @@
                     <div class="workspace-toolbar">
                         <div class="workspace-title-block">
                             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
-                            <span>DOOM Cyber IDE</span>
+                            <span>Workspace</span>
                         </div>
                         <button class="workspace-fullscreen-btn" onclick="window.open('/ide','_blank')" aria-label="Open fullscreen">
                             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
                             Fullscreen
                         </button>
                     </div>
-                    <iframe src="/ide" class="workspace-frame" id="workspace-ide-frame" title="DOOM Cyber IDE"></iframe>
+
+                    <!-- Overview (default, Phase 3 4.3): a clean project/file summary built from
+                         Work Context data DOOM already fetches and shows on Home (GET
+                         /api/work_context) -- no new backend capability, no filesystem automation,
+                         no expanded roots. The full Cyber IDE is one click away (secondary
+                         navigation), not auto-loaded into a hidden iframe on every page load. -->
+                    <div class="workspace-overview" id="workspace-overview">
+                        <div class="wo-card">
+                            <div class="wo-row"><span class="wo-key">Project</span><span class="wo-val" id="wo-project">Unknown</span></div>
+                            <div class="wo-row"><span class="wo-key">Workspace</span><span class="wo-val" id="wo-workspace">Unknown</span></div>
+                            <div class="wo-row"><span class="wo-key">Current file</span><span class="wo-val" id="wo-file">Unknown</span></div>
+                            <div class="wo-row"><span class="wo-key">Branch</span><span class="wo-val" id="wo-branch">Unknown</span></div>
+                        </div>
+                        <button type="button" class="workspace-open-ide-btn" id="btn-open-ide">Open DOOM Cyber IDE</button>
+                    </div>
+                    <iframe data-src="/ide" class="workspace-frame" id="workspace-ide-frame" title="DOOM Cyber IDE" hidden></iframe>
                 </div>
             </section>
 
@@ -731,17 +821,8 @@
                                 </div>
                                 <div class="sensor-item">
                                     <div class="sensor-info">
-                                        <span class="sensor-name">Voice Wake Words</span>
-                                        <span class="sensor-desc">"Hey DOOM", "Jarvis", "Hello DOOM", "DOOM"</span>
-                                    </div>
-                                    <div class="sensor-actions">
-                                        <span class="sensor-status sensor-active">Active</span>
-                                    </div>
-                                </div>
-                                <div class="sensor-item">
-                                    <div class="sensor-info">
-                                        <span class="sensor-name">Edge TTS Voice Engine</span>
-                                        <span class="sensor-desc">en-GB-RyanNeural — Cinematic British output</span>
+                                        <span class="sensor-name">Local Voice Engine (V9)</span>
+                                        <span class="sensor-desc">Kokoro / Piper / pyttsx3 — local, $0, Cost-Guard gated. Cloud TTS is never used.</span>
                                     </div>
                                     <div class="sensor-actions">
                                         <span class="sensor-status sensor-active">Active</span>
@@ -839,11 +920,39 @@
             </section>
 
         </main>
+
+        <!-- ASK unlock panel (V-UI D): page-level overlay, not nested in any single view, so it can
+             be presented regardless of which view is active. Hidden by default; doom-ui.js shows it
+             only while #v8-ask-status actually reports anything other than "active" (required,
+             unlocking, or a failed attempt), and hides it the instant status becomes "active" again.
+             The form inside is the EXACT same #v8-ask-unlock-form/#v8-ask-unlock/#v8-ask-unlock-btn
+             app.js already binds its submit handler to -- unchanged IDs, unchanged event binding,
+             unchanged request/CSRF/cookie logic. This is a presentation relocation only. -->
+        <div class="ask-unlock-overlay" id="ask-unlock-panel" hidden role="dialog" aria-modal="false" aria-labelledby="ask-unlock-title">
+            <div class="ask-unlock-card">
+                <div class="ask-unlock-head">
+                    <span class="ask-unlock-title" id="ask-unlock-title">Unlock ASK session</span>
+                    <button type="button" class="ask-unlock-dismiss" id="btn-ask-unlock-dismiss" aria-label="Dismiss">&times;</button>
+                </div>
+                <p class="ask-unlock-note">Owner-authenticated actions (filesystem writes, computer control, approvals) require an unlocked ASK session. Dismissing this does not unlock it — DOOM will keep asking until you do.</p>
+                <form class="v8-ask-unlock-form" id="v8-ask-unlock-form">
+                    <input
+                        type="password"
+                        id="v8-ask-unlock"
+                        class="v8-ask-unlock-input"
+                        placeholder="ASK unlock secret"
+                        autocomplete="off"
+                        aria-label="ASK unlock secret"
+                    >
+                    <button type="submit" class="v8-cs-start" id="v8-ask-unlock-btn">Unlock ASK</button>
+                </form>
+            </div>
+        </div>
     </div>
 
     <script src="/js/csrf_fetch.js?v=14.1"></script>
-    <script src="/js/app.js?v=4.0"></script>
-    <script src="/js/doom-ui.js?v=1.0"></script>
+    <script src="/js/app.js?v=14.22.0"></script>
+    <script src="/js/doom-ui.js?v=14.16.1"></script>
     <script src="/js/doom-approvals.js?v=1.0"></script>
     <script src="/js/doom-os-panel.js?v=1.0"></script>
 </body>

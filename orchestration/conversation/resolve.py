@@ -34,8 +34,21 @@ _WHY_IT = re.compile(
     re.IGNORECASE,
 )
 _TELL_MORE = re.compile(
-    r"^(tell me more|explain that|explain more|more (please|detail|details)?|"
-    r"elaborate|go deeper)[\s?.!]*$",
+    r"^(?:can you )?(tell me more|explain (?:that|it|this)(?: in (?:simpler|simple|plain) (?:words|terms|language))?|"
+    r"explain more|more (please|detail|details)?|elaborate|go deeper)[\s?.!]*$",
+    re.IGNORECASE,
+)
+_PRIOR_TURN_REFERENCE = re.compile(
+    r"\b(?:previous|earlier|last|just)\b.*\b(?:answer|message|say|said|ask|asked|tell|told|remember|phrase|word)\b"
+    r"|\b(?:what|can|could|please)\b.*\b(?:that|this|it)\b",
+    re.IGNORECASE,
+)
+_REPEAT_PRIOR_USER = re.compile(
+    r"^(?:what|which).{0,80}\b(?:i|we)\b.{0,80}"
+    r"\b(?:just|previous|last|earlier)\b.{0,80}"
+    r"\b(?:say|said|ask|asked|tell|told|mention|write)\b[\s?.!]*$"
+    r"|^(?!.*\b(?:just|previous|last|earlier)\b)(?:what|which).{0,80}\b(?:did|have)\b.{0,40}\b(?:i|we)\b.{0,80}"
+    r"\b(?:say|said|ask|asked|tell|told|mention|write)\b.*[\s?.!]*$",
     re.IGNORECASE,
 )
 _CONTINUE = re.compile(
@@ -144,6 +157,8 @@ def is_continuation_utterance(text: str) -> bool:
         or _TELL_MORE.match(q)
         or _CONTINUE.match(q)
         or _WHAT_MEAN.match(q)
+        or _REPEAT_PRIOR_USER.match(q)
+        or (len(q) <= 180 and _PRIOR_TURN_REFERENCE.search(q))
         or _WHICH.match(q)
         or _IS_BETTER.match(q)
         or _OTHER.match(q)
@@ -401,6 +416,33 @@ def resolve_conversation_reference(
         return ResolutionResult(
             status="RESOLVED",
             kind="tell_more",
+            original_text=original,
+            effective_text=effective[:800],
+            used_context=True,
+        )
+
+    if _REPEAT_PRIOR_USER.match(original):
+        effective = (
+            "Return the immediately preceding user message, not the current question. "
+            f"The preceding user message was: {topic}"
+        )
+        return ResolutionResult(
+            status="DIRECT",
+            kind="repeat_prior_user",
+            original_text=original,
+            effective_text=effective[:800],
+            clarification=topic[:300],
+            used_context=True,
+        )
+
+    if _PRIOR_TURN_REFERENCE.search(original):
+        effective = (
+            f"Answer the user's question about the immediately preceding exchange. "
+            f"Their previous question was: {topic}. Your previous answer was: {prior}"
+        )
+        return ResolutionResult(
+            status="RESOLVED",
+            kind="recall_prior",
             original_text=original,
             effective_text=effective[:800],
             used_context=True,

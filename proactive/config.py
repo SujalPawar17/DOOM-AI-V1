@@ -184,6 +184,17 @@ def is_v8_enabled() -> bool:
     return _bool_env("PROACTIVE_V8_ENABLED", False)
 
 
+def ask_unlock_prompts_disabled() -> bool:
+    """V14.16 owner-reversible flag. Default false (ASK behaves exactly as before). When true:
+    ordinary conversation is answered by a strictly conversation-only backend path that never
+    requires or requests an ASK session, and the dashboard hides the ASK unlock UI from its
+    normal flow. This never widens what may EXECUTE -- privileged/tool actions (filesystem
+    writes, computer control, approvals) still require an unlocked ASK session exactly as
+    before; only how much of ordinary chat depends on ASK changes. Unset (or set to 0) and
+    restart to fully restore the original ASK-gated behaviour -- no code path is removed."""
+    return _bool_env("DOOM_ASK_UNLOCK_PROMPTS_DISABLED", False)
+
+
 def is_v8_ledger_enabled() -> bool:
     """V8.7 persistent task ledger. Default false. Records state only; never executes."""
     return _bool_env("PROACTIVE_V8_LEDGER_ENABLED", False)

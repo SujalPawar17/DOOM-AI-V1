@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import threading
+from contextvars import ContextVar
 from typing import Any, Optional, Tuple
 
 from core.cost_guard.invoke import authorize_llm_provider
@@ -26,12 +27,103 @@ MAX_SYSTEM_PROMPT_CHARS = 3600
 MODEL_TIMEOUT_SEC = 50
 MAX_GENERATION_TOKENS = 256
 
+# V14.7.9: this capability never executes tools (see execute_respond()'s own docstring) -- every
+# response that reaches _finish_respond() is raw local-model text with executed=False and
+# allowed_to_execute=False, exactly the precondition core/v14/os_evidence.py's truthfulness guard
+# checks. core/v11/cognitive_orchestrator.py and core/v12/response_intelligence.py already enforce
+# this same guard on the Cognitive OS response path; this was the one documented gap -- the actual
+# default production path (PROACTIVE_V8_ENABLED=1 -> orchestration/production.py ->
+# orchestration/executor.py -> this module) had no equivalent check. Same wording as V11's
+# TRUTHFULNESS_GUARD_TEXT for a consistent owner-facing message; duplicated as a local literal
+# rather than imported, since core.v11 imports FROM orchestration/ (importing the reverse way here
+# would be a backwards, avoidable cross-layer dependency for a three-line string).
+TRUTHFULNESS_GUARD_TEXT = (
+    "I can't actually perform actions here, including running commands or scripts — I can only "
+    "talk things through. Nothing was run or changed."
+)
+
 TIMEOUT_FOLLOWUP_BASE = (
     "I couldn't finish that follow-up with the local model in time. Please try again."
 )
 
 _PROVIDER_LOCK = threading.Lock()
 _TEST_PROVIDER: Any = None
+_RESPONSE_LANGUAGE_HINT: ContextVar[str] = ContextVar("doom_response_language_hint", default="")
+# A dashboard thread is presentation/context selection only.  It is never an
+# identity or authorization input; the durable repository still scopes every
+# read by the authenticated owner as well as this bounded thread key.
+_RESPONSE_THREAD_HINT: ContextVar[str] = ContextVar("doom_response_thread_hint", default="default")
+
+
+def set_response_language_hint(language: Optional[str]):
+    """Set one request-scoped, non-authoritative language hint.
+
+    The value originates in local Whisper/dashboard selection and is used only
+    to phrase a conversational reply. It never reaches planning, identity,
+    approval, or tool execution.
+    """
+    code = str(language or "").replace("_", "-").split("-", 1)[0].strip().lower()
+    return _RESPONSE_LANGUAGE_HINT.set(code if code in {"en", "hi", "mr"} else "")
+
+
+def reset_response_language_hint(token) -> None:
+    _RESPONSE_LANGUAGE_HINT.reset(token)
+
+
+def set_response_thread_hint(thread_id: Optional[str]):
+    """Set one request-scoped durable conversation thread selection."""
+    return _RESPONSE_THREAD_HINT.set(str(thread_id or "default")[:64])
+
+
+def reset_response_thread_hint(token) -> None:
+    _RESPONSE_THREAD_HINT.reset(token)
+
+
+def _language_instruction(text: str, preferred_language: str = "") -> str:
+    """A short local-model instruction that preserves language and code switching."""
+    clean = str(text or "")
+    lower = clean.lower()
+    if ("reply in marathi" in lower or "speak in marathi" in lower or
+            "मराठीत" in clean or "मराठीमध्ये" in clean):
+        target = "Marathi"
+    elif ("reply in hindi" in lower or "speak in hindi" in lower or
+          "हिंदी में" in clean or "हिंदीमध्ये" in clean):
+        target = "Hindi"
+    elif _RESPONSE_LANGUAGE_HINT.get() == "en":
+        target = "English"
+    elif _RESPONSE_LANGUAGE_HINT.get() == "mr":
+        target = "Marathi"
+    elif _RESPONSE_LANGUAGE_HINT.get() == "hi":
+        target = "Hindi"
+    elif preferred_language in {"en", "hi", "mr"}:
+        target = {"en": "English", "hi": "Hindi", "mr": "Marathi"}[preferred_language]
+    elif any("\u0900" <= c <= "\u097f" for c in clean):
+        # Hindi and Marathi share Devanagari; retain the user's script and
+        # wording instead of falsely claiming a precise script-only detection.
+        return "Reply in the user's language and preserve their Devanagari and any English code-switching."
+    else:
+        return "Reply in the user's language and preserve any natural code-switching."
+    return f"Reply in {target}; preserve any English code-switching the user used."
+
+
+def _personalization_instruction(owner_id: str, user_text: str) -> str:
+    """Build bounded style guidance from allowlisted explicit owner facts only."""
+    try:
+        from orchestration.conversation.personal_memory import conversation_preferences
+        preferences = conversation_preferences(owner_id)
+    except Exception:
+        preferences = {}
+    language = _language_instruction(user_text, preferences.get("reply_language", ""))
+    parts = [language]
+    length = preferences.get("response_length")
+    if length == "concise":
+        parts.append("Keep the response concise unless the user asks for detail.")
+    elif length == "detailed":
+        parts.append("Give a clear, moderately detailed response unless the user asks for brevity.")
+    style = preferences.get("conversation_style")
+    if style in {"direct", "formal", "casual", "technical"}:
+        parts.append(f"Use a {style} conversational style unless the user explicitly requests another style.")
+    return " ".join(parts)
 
 _SECRETISH = re.compile(
     r"(?i)(api[_-]?key|authorization|password|secret|token|cookie)\s*[=:]\s*\S+"
@@ -103,6 +195,9 @@ _MEMORY_META_REFUSAL = re.compile(
     r"context\s+block"
     r")\b"
 )
+_UNVERIFIED_MEMORY_CLAIM = re.compile(
+    r"(?i)\b(?:i(?:'ll| will) remember|i(?:'ve| have) (?:saved|stored)|saved (?:that|this) (?:to )?(?:memory|long[- ]term memory))\b"
+)
 
 
 def use_respond_provider_for_tests(provider: Any) -> None:
@@ -152,13 +247,39 @@ def _param_text(step: PlanStep) -> str:
     return str(dict(step.parameters).get("text") or "")
 
 
-def _finish_respond(plan: GoalPlan, user_text: str, body: str) -> Tuple[str, str]:
+def _finish_respond(plan: GoalPlan, user_text: str, body: str, *, model_generated: bool = True) -> Tuple[str, str]:
+    """model_generated=True (the default) guards body with claims_unexecuted_action() before
+    returning/recording it -- see the guard's own docstring at the top of this module. Callers
+    that pass genuinely VERIFIED, STRUCTURED text (goal-experience recall, user-model recall,
+    a direct personal-memory fact, or a fixed clarification prompt) must pass
+    model_generated=False: that text can legitimately describe a real, already-confirmed past
+    event or status using the exact same words ("completed", "done", "successfully") the guard
+    looks for in FRESH, unverified model narration, and is not the thing this guard exists to
+    catch (confirmed by a real regression: test_v828_experience_ux.py's goal-history recall
+    legitimately returns text containing "COMPLETED" and was wrongly rewritten before this
+    parameter was added). The default stays True (guard applied) so any future call site that
+    forgets to classify itself fails toward applying the protection, not skipping it."""
     text = scrub_internal_markers(_redact(body))
     if len(text) > MAX_OUTPUT_CHARS:
         return ExecutionStatus.OUTPUT_LIMIT.value, ""
     text = text.strip()
     if not text:
         return ExecutionStatus.LOCAL_MODEL_ERROR.value, ""
+    # RESPOND is informational only. Durable transcript retention is not an
+    # explicit personal-fact write, so a model must not present it as one.
+    # Genuine MEMORY_SAVE uses orchestration.executor after a committed write
+    # and does not come through this responder path.
+    if model_generated and _UNVERIFIED_MEMORY_CLAIM.search(text):
+        text = "I can keep that in this conversation, but it has not been saved as a personal memory."
+    # V14.7.9: this capability never executes anything (see execute_respond()'s docstring), so a
+    # response claiming or simulating that a command/script/action ran is always false when it
+    # came from the raw local model. Corrected BEFORE record_conversation_turn so the stored turn
+    # reflects the truthful text too, not the original hallucination a later turn could otherwise
+    # reference as established fact.
+    if model_generated:
+        from core.v14.os_evidence import claims_unexecuted_action
+        if claims_unexecuted_action(text):
+            text = TRUTHFULNESS_GUARD_TEXT
     try:
         from orchestration.conversation.context import record_conversation_turn
         record_conversation_turn(
@@ -215,7 +336,7 @@ def execute_respond(step: PlanStep, plan: GoalPlan) -> Tuple[str, str]:
         )
         if ex is not None:
             text = str(ex or "").strip()[:MAX_OUTPUT_CHARS]
-            return _finish_respond(plan, user_text, text)
+            return _finish_respond(plan, user_text, text, model_generated=False)
     except Exception:
         pass
 
@@ -230,7 +351,7 @@ def execute_respond(step: PlanStep, plan: GoalPlan) -> Tuple[str, str]:
         )
         if um is not None:
             text = str(um or "").strip()[:MAX_OUTPUT_CHARS]
-            return _finish_respond(plan, user_text, text)
+            return _finish_respond(plan, user_text, text, model_generated=False)
     except Exception:
         pass
 
@@ -265,9 +386,28 @@ def execute_respond(step: PlanStep, plan: GoalPlan) -> Tuple[str, str]:
             session,
             for_continuation=continuation,
         )
+        # V14.19: when the process-local session thread is empty after a
+        # restart/channel switch, hydrate only the bounded owner-default
+        # durable transcript. Public /api/converse uses public_converse and is
+        # explicitly denied by durable_history.context_for().
+        if owner:
+            from orchestration.conversation.durable_history import context_for
+            from orchestration.conversation.thread import ConversationTurn
+            durable = context_for(owner, user_text, thread_id=_RESPONSE_THREAD_HINT.get())
+            if durable:
+                # The shared owner transcript is authoritative for continuity
+                # across voice/text channels. It is already bounded and may
+                # include the same recent session turns, avoiding a merge that
+                # could duplicate context or exceed the prompt budget.
+                thread = tuple(
+                    ConversationTurn(item.user_text, item.assistant_text, index)
+                    for index, item in enumerate(durable)
+                )
         resolution = resolve_conversation_reference(user_text, thread)
         if resolution.status == "CLARIFY" and resolution.clarification:
-            return _finish_respond(plan, user_text, resolution.clarification)
+            return _finish_respond(plan, user_text, resolution.clarification, model_generated=False)
+        if resolution.status == "DIRECT" and resolution.clarification:
+            return _finish_respond(plan, user_text, resolution.clarification, model_generated=False)
         if resolution.status == "RESOLVED" and resolution.effective_text:
             effective_text = resolution.effective_text
         anchor = current_anchor_turn(thread)
@@ -285,7 +425,7 @@ def execute_respond(step: PlanStep, plan: GoalPlan) -> Tuple[str, str]:
     if not direct and effective_text != user_text:
         direct = _try_direct_memory_answer(plan, effective_text)
     if direct:
-        return _finish_respond(plan, user_text, direct)
+        return _finish_respond(plan, user_text, direct, model_generated=False)
 
     provider = _provider()
     name = str(getattr(provider, "name", "") or "").strip().lower()
@@ -323,13 +463,15 @@ def execute_respond(step: PlanStep, plan: GoalPlan) -> Tuple[str, str]:
     # refreshed elsewhere -- but NOT for an ordinary unrelated question, to avoid paying that cost
     # on every single turn.
     extras = []
+    # Response-style metadata only: never authorization or executable context.
+    extras.append(_personalization_instruction(owner, user_text))
     try:
         from core.v14.work_context import is_context_sensitive, refresh_from_ide, render_prompt_block
         if is_context_sensitive(effective_text):
             refresh_from_ide()
-        wc_block = render_prompt_block()
-        if wc_block:
-            extras.append(wc_block)
+            wc_block = render_prompt_block()
+            if wc_block:
+                extras.append(wc_block)
     except Exception:
         pass
     # Inject bounded conversation thread as an explicit untrusted block.
@@ -383,5 +525,5 @@ def execute_respond(step: PlanStep, plan: GoalPlan) -> Tuple[str, str]:
         if not rescue and effective_text != user_text:
             rescue = _try_direct_memory_answer(plan, effective_text)
         if rescue:
-            return _finish_respond(plan, user_text, rescue)
+            return _finish_respond(plan, user_text, rescue, model_generated=False)
     return _finish_respond(plan, user_text, raw)
