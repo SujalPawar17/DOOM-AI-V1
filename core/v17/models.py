@@ -130,6 +130,12 @@ class ReasoningContext:
     conversation_history: Optional[List[Dict[str, Any]]] = None
     # Mode used
     mode: ReasoningMode = ReasoningMode.STANDARD
+    # V18.2.0: Goal progress & dependency intelligence
+    goal_progress: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    # V18.2.0: Priority intelligence
+    priority_intelligence: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    # V18.2.0: Proactive insights
+    proactive_insights: List[Dict[str, Any]] = field(default_factory=list)
 
 
 # ============================================================================

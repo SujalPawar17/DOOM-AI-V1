@@ -417,3 +417,11 @@ def refresh_from_ide(store: Optional[WorkContextStore] = None) -> None:
         # unknown over one bad probe.
         for name in ("repository", "branch"):
             store.clear_field(name, Evidence.GIT)
+
+
+def refresh_all_evidence(owner_id: str, store: Optional[WorkContextStore] = None) -> None:
+    """Refresh all evidence sources. Baseline version only refreshes IDE/GIT evidence.
+    DOOM_TASK and MEMORY evidence are not auto-refreshed in baseline; they come from explicit saves."""
+    store = store or get_work_context_store()
+    # Baseline: only IDE/GIT refresh available
+    refresh_from_ide(store)

@@ -19,7 +19,7 @@ from __future__ import annotations
 import datetime as _dt
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Callable, Dict, Optional
 
@@ -52,6 +52,20 @@ class Triage:
     text: str
     diagnostic: str
     speak: bool = True
+    response_status: str = "SUCCESS"
+
+@dataclass(frozen=True)
+class ConversationReply:
+    """Information-only responder outcome used internally by ``triage``."""
+
+    text: str
+    status: str = "SUCCESS"
+    model_latency_ms: int = 0
+    context_latency_ms: int = 0
+    prompt_latency_ms: int = 0
+    inference_latency_ms: int = 0
+    model_name: str = ""
+    model_usage: Dict[str, Any] = field(default_factory=dict)
 
 
 _TIME = re.compile(r"(?i)^\W*(?:what(?:'s| is)?\s+(?:the\s+)?(?:current\s+)?time(?:\s+(?:is\s+it|now|right\s+now))?|"

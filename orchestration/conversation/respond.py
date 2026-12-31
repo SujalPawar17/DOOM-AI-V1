@@ -20,6 +20,12 @@ from orchestration.executor_errors import ExecutionStatus
 from orchestration.goal.plan_registry import CONVERSATION_MAX_TEXT
 from orchestration.goal.plan_types import GoalPlan, PlanStep
 
+class ReasoningMode:
+    FAST = "FAST"
+    STANDARD = "STANDARD"
+    DEEP = "DEEP"
+
+
 MAX_INPUT_CHARS = CONVERSATION_MAX_TEXT
 MAX_OUTPUT_CHARS = 2048
 MAX_CONTEXT_CHARS = 512
@@ -465,6 +471,16 @@ def execute_respond(step: PlanStep, plan: GoalPlan) -> Tuple[str, str]:
     extras = []
     # Response-style metadata only: never authorization or executable context.
     extras.append(_personalization_instruction(owner, user_text))
+    try:
+        from core.v17.context_builder import ContextBuilder
+        if owner:
+            _pref_block = ContextBuilder(owner).get_personalization_prompt_block(
+                mode=ReasoningMode.STANDARD, max_chars=900,
+            )
+            if _pref_block:
+                extras.append(_pref_block)
+    except Exception:
+        pass
     try:
         from core.v14.work_context import is_context_sensitive, refresh_from_ide, render_prompt_block
         if is_context_sensitive(effective_text):
