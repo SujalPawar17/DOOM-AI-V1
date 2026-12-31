@@ -3,6 +3,8 @@ import sys
 import json
 import asyncio
 import time
+import uuid
+import base64
 from datetime import datetime, timezone
 import types
 import re
@@ -42,7 +44,7 @@ from core.commands import submit_user_input
 from core.cognition import cognitive_engine
 
 from core.v14 import security_audit
-from core.v14.http_boundary import SecurityBoundaryMiddleware, bind_host, safe_origins, session_of
+from core.v14.http_boundary import SecurityBoundaryMiddleware, bind_host, csrf_matches, safe_origins, session_of
 from core.v14.tool_quarantine import authorized_tool_scope
 from core.v14.workspace import WorkspaceViolation, resolve_readable, resolve_within
 
@@ -166,10 +168,17 @@ def _ensure_public_conversation_turn(user_text: str, assistant_text: str, conver
         return
 
 
-def _public_converse_reply(responder: Any, user_text: str, conversation_id: str) -> str:
-    answer = str(responder(user_text, _PUBLIC_CONVERSE_OWNER, conversation_id) or "")
-    _ensure_public_conversation_turn(user_text, answer, conversation_id)
-    return answer
+def _public_converse_reply(responder: Any, user_text: str, conversation_id: str) -> Any:
+    raw = responder(user_text, _PUBLIC_CONVERSE_OWNER, conversation_id)
+    # Preserve a local-model status for triage and the browser.  A failed
+    # generation must not be presented as a successful anonymous turn, nor
+    # should it contaminate the bounded public context.  This browser UUID is
+    # still correlation only -- never an identity or durable memory key.
+    answer = str(getattr(raw, "text", raw) or "")
+    status_val = str(getattr(raw, "status", "SUCCESS") or "SUCCESS")
+    if status_val == "SUCCESS":
+        _ensure_public_conversation_turn(user_text, answer, conversation_id)
+    return raw
 
 
 def _dashboard_origins() -> frozenset:
@@ -340,12 +349,24 @@ async def on_server_startup():
 
 @app.on_event("shutdown")
 async def on_server_shutdown():
+    global dashboard_loop, is_clap_processing, _conversation_stop_requested
+    # Do not leave a queued local response speaking while this dashboard server
+    # is going away. This only stops the existing V9 facade; it neither opens a
+    # microphone nor changes the frozen voice/STT configuration.
+    _conversation_stop_requested = True
+    is_clap_processing = False
+    try:
+        from core.v14.dashboard_voice import stop_dashboard_voice_if_initialized
+        await asyncio.to_thread(stop_dashboard_voice_if_initialized)
+    except Exception:
+        pass
     try:
         if os.getenv("DOOM_DASHBOARD_TEST_MODE") != "1":
             sound_detector.stop_detector()
             print("[DASHBOARD] Acoustic Clap Sensor stopped.")
     except Exception:
         pass
+    dashboard_loop = None
 
 
 def broadcast_hud_event(event_dict: dict):
@@ -726,6 +747,932 @@ async def get_work_context():
     body["reliable_project"] = reliable_project(ctx)
     return {"ok": True, "work_context": body}
 
+
+# ── V15.0 Personal Intelligence API ─────────────────────────────────────
+# Read-only and write endpoints for personal context. All owner-scoped via
+# session-gated owner_id. File-backed JSON store (works offline when
+# PostgreSQL is unavailable). No model output is ever treated as verified fact.
+
+def _v15_owner(request: Request) -> str:
+    return str(session_of(request).get("owner_id") or "").strip()[:64]
+
+
+@app.get("/api/personal_intelligence/context")
+async def v15_pi_context(request: Request):
+    """Unified personal context for the authenticated owner."""
+    from core.v15 import get_personal_context_dict
+    owner = _v15_owner(request)
+    return {"ok": True, "context": get_personal_context_dict(owner)}
+
+
+@app.get("/api/personal_intelligence/priorities")
+async def v15_pi_priorities(request: Request):
+    """Deterministically ranked priorities (what to focus on)."""
+    from core.v15 import PersonalIntelligenceEngine, personal_store
+    owner = _v15_owner(request)
+    eng = PersonalIntelligenceEngine(store=personal_store)
+    return {"ok": True, "priorities": eng.get_priorities(owner)}
+
+
+@app.get("/api/personal_intelligence/blocked")
+async def v15_pi_blocked(request: Request):
+    """Blocked tasks and goals (dependency or missing next action)."""
+    from core.v15 import PersonalIntelligenceEngine, personal_store
+    owner = _v15_owner(request)
+    eng = PersonalIntelligenceEngine(store=personal_store)
+    return {"ok": True, "blocked": eng.get_blocked(owner)}
+
+
+@app.get("/api/personal_intelligence/upcoming")
+async def v15_pi_upcoming(request: Request, days: int = 30):
+    """Upcoming dates/deadlines within the window."""
+    from core.v15 import PersonalIntelligenceEngine, personal_store
+    owner = _v15_owner(request)
+    eng = PersonalIntelligenceEngine(store=personal_store)
+    try:
+        days = max(1, min(int(days or 30), 365))
+    except (TypeError, ValueError):
+        days = 30
+    return {"ok": True, "upcoming": eng.get_upcoming(owner, days=days)}
+
+
+@app.get("/api/personal_intelligence/insights")
+async def v15_pi_insights(request: Request):
+    """Active (non-dismissed) proactive insights."""
+    from core.v15 import personal_store
+    owner = _v15_owner(request)
+    return {"ok": True, "insights": personal_store.list_insights(owner)}
+
+
+@app.post("/api/personal_intelligence/insights/{insight_id}/dismiss")
+async def v15_pi_dismiss_insight(request: Request, insight_id: str):
+    """Dismiss a proactive insight (owner action, informational only)."""
+    from core.v15 import personal_store
+    owner = _v15_owner(request)
+    ok = personal_store.dismiss_insight(owner, insight_id)
+    return {"ok": ok}
+
+
+@app.get("/api/personal_intelligence/profile")
+async def v15_pi_profile_get(request: Request):
+    from core.v15 import personal_store
+    owner = _v15_owner(request)
+    prof = personal_store.get_profile(owner)
+    return {"ok": True, "profile": prof}
+
+
+@app.post("/api/personal_intelligence/profile")
+async def v15_pi_profile_set(request: Request, body: V15ProfileRequest):
+    from core.v15 import personal_store
+    owner = _v15_owner(request)
+    personal_store.set_profile(owner, body.model_dump())
+    return {"ok": True}
+
+
+@app.get("/api/personal_intelligence/goals")
+async def v15_pi_goals_list(request: Request):
+    from core.v15 import personal_store
+    owner = _v15_owner(request)
+    return {"ok": True, "goals": personal_store.list_goals(owner)}
+
+
+@app.post("/api/personal_intelligence/goals")
+async def v15_pi_goals_create(request: Request, body: V15GoalRequest):
+    from core.v15 import personal_store
+    owner = _v15_owner(request)
+    personal_store.set_goal(owner, body.model_dump())
+    return {"ok": True}
+
+
+@app.get("/api/personal_intelligence/projects")
+async def v15_pi_projects_list(request: Request):
+    from core.v15 import personal_store
+    owner = _v15_owner(request)
+    return {"ok": True, "projects": personal_store.list_projects(owner)}
+
+
+@app.post("/api/personal_intelligence/projects")
+async def v15_pi_projects_create(request: Request, body: V15ProjectRequest):
+    from core.v15 import personal_store
+    owner = _v15_owner(request)
+    personal_store.set_project(owner, body.model_dump())
+    return {"ok": True}
+
+
+@app.get("/api/personal_intelligence/tasks")
+async def v15_pi_tasks_list(request: Request):
+    from core.v15 import personal_store
+    owner = _v15_owner(request)
+    return {"ok": True, "tasks": personal_store.list_tasks(owner)}
+
+
+@app.post("/api/personal_intelligence/tasks")
+async def v15_pi_tasks_create(request: Request, body: V15TaskRequest):
+    from core.v15 import personal_store
+    owner = _v15_owner(request)
+    personal_store.set_task(owner, body.model_dump())
+    return {"ok": True}
+
+
+@app.get("/api/personal_intelligence/decisions")
+async def v15_pi_decisions_list(request: Request):
+    from core.v15 import personal_store
+    owner = _v15_owner(request)
+    return {"ok": True, "decisions": personal_store.list_decisions(owner)}
+
+
+@app.post("/api/personal_intelligence/decisions")
+async def v15_pi_decisions_create(request: Request, body: V15DecisionRequest):
+    from core.v15 import personal_store
+    owner = _v15_owner(request)
+    personal_store.set_decision(owner, body.model_dump())
+    return {"ok": True}
+
+
+@app.get("/api/personal_intelligence/dates")
+async def v15_pi_dates_list(request: Request):
+    from core.v15 import personal_store
+    owner = _v15_owner(request)
+    return {"ok": True, "dates": personal_store.list_dates(owner)}
+
+
+@app.post("/api/personal_intelligence/dates")
+async def v15_pi_dates_create(request: Request, body: V15DateRequest):
+    from core.v15 import personal_store
+    owner = _v15_owner(request)
+    personal_store.set_date(owner, body.model_dump())
+    return {"ok": True}
+
+
+# ── V15.1 Planning & Priority Intelligence API ──────────────────────────
+
+class V15TaskDurationRequest(BaseModel):
+    estimated_duration_minutes: Optional[int] = None
+
+
+class V15GoalProgressRequest(BaseModel):
+    progress: float = 0.0
+    progress_evidence: str = ""
+    progress_source: str = "estimated"
+
+
+class V15DailyPlanRequest(BaseModel):
+    working_hours: Optional[float] = None
+    work_start_hour: Optional[int] = None
+    work_end_hour: Optional[int] = None
+
+
+@app.get("/api/personal_intelligence/priority")
+async def v15_pi_priority(request: Request):
+    """Explainable priority calculations for all active tasks."""
+    from core.v15 import PriorityEngine, personal_store
+    owner = _v15_owner(request)
+    eng = PriorityEngine(store=personal_store)
+    calcs = eng.calculate_all_task_priorities(owner)
+    return {
+        "ok": True,
+        "priorities": [
+            {
+                "task_id": c.item_id,
+                "title": c.title,
+                "owner_priority": c.owner_priority.value if c.owner_priority else None,
+                "calculated_priority": c.calculated_priority.value,
+                "suggested_priority": c.suggested_priority.value,
+                "total_score": c.total_score,
+                "data_quality": c.data_quality,
+                "explanation": c.explanation,
+            }
+            for c in calcs
+        ],
+    }
+
+
+@app.get("/api/personal_intelligence/daily_plan")
+async def v15_pi_daily_plan(request: Request):
+    """Generate a realistic daily plan."""
+    from core.v15 import DailyPlanner, personal_store
+    owner = _v15_owner(request)
+    planner = DailyPlanner(store=personal_store)
+    plan = planner.plan_day(owner_id=owner)
+    return {"ok": True, "plan": plan.to_dict()}
+
+
+@app.get("/api/personal_intelligence/next_hours")
+async def v15_pi_next_hours(request: Request, hours: float = 2):
+    """Plan the next N hours from now."""
+    from core.v15 import DailyPlanner, personal_store
+    owner = _v15_owner(request)
+    planner = DailyPlanner(store=personal_store)
+    try:
+        hours = max(0.5, min(float(hours or 2), 24.0))
+    except (TypeError, ValueError):
+        hours = 2.0
+    plan = planner.plan_next_hours(owner_id=owner, hours=hours)
+    return {"ok": True, "plan": plan.to_dict()}
+
+
+@app.get("/api/personal_intelligence/goal_progress")
+async def v15_pi_goal_progress(request: Request):
+    """Assess progress for all active goals."""
+    from core.v15 import GoalProgressEngine, personal_store
+    owner = _v15_owner(request)
+    eng = GoalProgressEngine(store=personal_store)
+    return {"ok": True, "summary": eng.summary(owner)}
+
+
+@app.get("/api/personal_intelligence/deadlines")
+async def v15_pi_deadlines(request: Request, days: int = 30):
+    """Deadline and commitment intelligence."""
+    from core.v15 import DeadlineEngine, personal_store
+    owner = _v15_owner(request)
+    eng = DeadlineEngine(store=personal_store)
+    try:
+        days = max(1, min(int(days or 30), 365))
+    except (TypeError, ValueError):
+        days = 30
+    intel = eng.assess(owner, days_ahead=days)
+    return {
+        "ok": True,
+        "summary": intel.summary,
+        "overdue": [
+            {
+                "item_id": i.item_id,
+                "kind": i.item_kind,
+                "title": i.title,
+                "date": i.date,
+                "days_until": i.days_until,
+                "is_confirmed": i.is_confirmed,
+                "priority": i.priority,
+            }
+            for i in intel.overdue_tasks
+        ],
+        "upcoming": [
+            {
+                "item_id": i.item_id,
+                "kind": i.item_kind,
+                "title": i.title,
+                "date": i.date,
+                "days_until": i.days_until,
+                "is_confirmed": i.is_confirmed,
+                "priority": i.priority,
+            }
+            for i in intel.upcoming_deadlines
+        ],
+        "milestones": [
+            {
+                "item_id": i.item_id,
+                "title": i.title,
+                "date": i.date,
+                "days_until": i.days_until,
+                "is_confirmed": i.is_confirmed,
+            }
+            for i in intel.approaching_milestones
+        ],
+        "unconfirmed": [
+            {
+                "item_id": i.item_id,
+                "title": i.title,
+                "date": i.date,
+                "days_until": i.days_until,
+                "source": i.source,
+            }
+            for i in intel.unconfirmed_dates
+        ],
+        "conflicts": intel.schedule_conflicts,
+        "dependency_threats": intel.dependency_threats,
+    }
+
+
+@app.get("/api/personal_intelligence/weekly_review")
+async def v15_pi_weekly_review(request: Request):
+    """Generate a weekly planning and review summary."""
+    from core.v15 import WeeklyReviewEngine, personal_store
+    owner = _v15_owner(request)
+    eng = WeeklyReviewEngine(store=personal_store)
+    review = eng.review_week(owner_id=owner)
+    return {"ok": True, "review": review.to_dict()}
+
+
+# ── V18.3.0 Goal-Oriented Execution & Outcome Intelligence API ──────────────
+
+class V18GoalDecomposeRequest(BaseModel):
+    goal_id: str
+
+
+class V18MilestoneUpdateRequest(BaseModel):
+    milestone_id: str
+    status: str  # PENDING, IN_PROGRESS, COMPLETED, BLOCKED, SKIPPED
+    completion_evidence: str = ""
+
+
+class V18GoalVerificationRequest(BaseModel):
+    goal_id: str
+    evidence: List[Dict[str, Any]]  # List of {type: str, description: str, raw_data: dict}
+
+
+class V18GoalOutcomeRequest(BaseModel):
+    goal_id: str
+
+
+@app.get("/api/personal_intelligence/goal_decompositions")
+async def v18_goal_decompositions_list(request: Request):
+    """List all goal decompositions for the owner."""
+    from core.v15 import personal_store
+    owner = _v15_owner(request)
+    decomps = personal_store.list_goal_decompositions(owner)
+    return {"ok": True, "decompositions": decomps}
+
+
+@app.post("/api/personal_intelligence/goal_decompose")
+async def v18_goal_decompose(request: Request, body: V18GoalDecomposeRequest):
+    """Decompose a goal into milestones and tasks."""
+    from core.v15.goal_decomposition import GoalDecompositionEngine
+    owner = _v15_owner(request)
+    engine = GoalDecompositionEngine()
+    result = engine.decompose_goal(owner, body.goal_id)
+    engine.save_decomposition(owner, result)
+    return {
+        "ok": True,
+        "decomposition": result.decomposition.to_dict(),
+        "milestones": [m.to_dict() for m in result.decomposition.milestones],
+        "suggested_tasks": result.suggested_tasks,
+        "dependencies": result.dependencies,
+        "reasoning": result.reasoning,
+        "confidence": result.confidence,
+    }
+
+
+@app.get("/api/personal_intelligence/goal_decompositions/{decomposition_id}")
+async def v18_goal_decomposition_get(request: Request, decomposition_id: str):
+    """Get a specific goal decomposition."""
+    from core.v15 import personal_store
+    owner = _v15_owner(request)
+    decomp = personal_store.get_goal_decomposition(owner, decomposition_id)
+    if not decomp:
+        return {"ok": False, "error": "Decomposition not found"}
+    return {"ok": True, "decomposition": decomp}
+
+
+@app.get("/api/personal_intelligence/goals/{goal_id}/decomposition")
+async def v18_goal_decomposition_by_goal(request: Request, goal_id: str):
+    """Get decomposition for a specific goal."""
+    from core.v15 import personal_store
+    owner = _v15_owner(request)
+    decomp = personal_store.get_goal_decomposition_by_goal(owner, goal_id)
+    if not decomp:
+        return {"ok": False, "error": "No decomposition found for this goal"}
+    return {"ok": True, "decomposition": decomp}
+
+
+@app.get("/api/personal_intelligence/goals/{goal_id}/milestones")
+async def v18_goal_milestones_list(request: Request, goal_id: str):
+    """List milestones for a goal."""
+    from core.v15 import personal_store
+    owner = _v15_owner(request)
+    milestones = personal_store.list_milestones_for_goal(owner, goal_id)
+    return {"ok": True, "milestones": milestones}
+
+
+@app.post("/api/personal_intelligence/milestones/update")
+async def v18_milestone_update(request: Request, body: V18MilestoneUpdateRequest):
+    """Update a milestone status."""
+    from core.v15.goal_decomposition import GoalDecompositionEngine
+    from core.v15.models import MilestoneStatus
+    owner = _v15_owner(request)
+    engine = GoalDecompositionEngine()
+    
+    try:
+        status = MilestoneStatus(body.status.upper())
+    except ValueError:
+        return {"ok": False, "error": f"Invalid status: {body.status}"}
+    
+    ok = engine.update_milestone_status(
+        owner_id=owner,
+        milestone_id=body.milestone_id,
+        status=status,
+        completion_evidence=body.completion_evidence,
+    )
+    return {"ok": ok, "message": "Milestone updated" if ok else "Failed to update milestone"}
+
+
+@app.get("/api/personal_intelligence/goals/{goal_id}/progress")
+async def v18_goal_progress_detailed(request: Request, goal_id: str):
+    """Get detailed goal progress with milestones and blockers."""
+    from core.v15.goal_progress import GoalProgressEngine
+    owner = _v15_owner(request)
+    engine = GoalProgressEngine()
+    progress = engine.assess_goal(owner, goal_id)
+    if not progress:
+        return {"ok": False, "error": "Goal not found"}
+    
+    # Get milestones
+    milestones = personal_store.list_milestones_for_goal(owner, goal_id)
+    
+    return {
+        "ok": True,
+        "goal_id": progress.goal_id,
+        "title": progress.title,
+        "status": progress.status,
+        "priority": progress.priority,
+        "progress": progress.progress,
+        "progress_source": progress.progress_source,
+        "progress_evidence": progress.progress_evidence,
+        "next_actionable_step": progress.next_actionable_step,
+        "blockers": progress.blockers,
+        "blocker_task_ids": progress.blocker_task_ids,
+        "milestones": milestones,
+        "completed_tasks": progress.completed_tasks,
+        "outstanding_tasks": progress.outstanding_tasks,
+        "blocked_tasks": progress.blocked_tasks,
+    }
+
+
+@app.post("/api/personal_intelligence/goals/verify")
+async def v18_goal_verify(request: Request, body: V18GoalVerificationRequest):
+    """Verify goal completion with evidence."""
+    from core.v15.outcome_intelligence import verify_goal_completion, Evidence, EvidenceType
+    owner = _v15_owner(request)
+    
+    evidence = []
+    for e in body.evidence:
+        try:
+            evidence.append(Evidence(
+                evidence_id=e.get("evidence_id", f"ev_{uuid.uuid4().hex[:8]}"),
+                evidence_type=EvidenceType(e["type"]),
+                description=e.get("description", ""),
+                raw_data=e.get("raw_data", {}),
+                collected_at=time.time(),
+                collected_by=e.get("collected_by", "owner"),
+                confidence=float(e.get("confidence", 0.8)),
+            ))
+        except Exception as e:
+            return {"ok": False, "error": f"Invalid evidence: {e}"}
+    
+    engine = OutcomeIntelligenceEngine()
+    result = engine.verify_goal_completion(owner, body.goal_id, evidence)
+    
+    return {
+        "ok": result.verified,
+        "verified": result.verified,
+        "missing_evidence": [e.value for e in result.missing_evidence],
+        "notes": result.verification_notes,
+    }
+
+
+@app.get("/api/personal_intelligence/goals/{goal_id}/outcome")
+async def v18_goal_outcome(request: Request, goal_id: str):
+    """Get outcome summary for a goal."""
+    from core.v15.outcome_intelligence import get_goal_outcome_summary
+    owner = _v15_owner(request)
+    summary = get_goal_outcome_summary(owner, goal_id)
+    return {"ok": True, "summary": summary}
+
+
+@app.get("/api/personal_intelligence/outcome_insights")
+async def v18_outcome_insights(request: Request):
+    """Get outcome-based insights for all goals."""
+    from core.v15.outcome_intelligence import get_outcome_insights
+    owner = _v15_owner(request)
+    insights = get_outcome_insights(owner)
+    return {"ok": True, "insights": insights}
+
+
+@app.get("/api/personal_intelligence/outcome_summary")
+async def v18_outcome_summary(request: Request):
+    """Get outcome summary for all goals."""
+    from core.v15.outcome_intelligence import get_outcome_insights, get_goal_outcome_summary
+    owner = _v15_owner(request)
+    
+    goals = personal_store.list_goals(owner)
+    summaries = []
+    for g in goals:
+        if g.get("status") == "ACTIVE":
+            summary = get_goal_outcome_summary(owner, g["goal_id"])
+            summaries.append({
+                "goal_id": summary.goal_id,
+                "title": g.get("title", ""),
+                "total_claims": summary.total_claims,
+                "verified_claims": summary.verified_claims,
+                "stages_achieved": [s.value for s in summary.stages_achieved],
+                "progress_delta": summary.progress_delta,
+                "completion_verified": summary.completion_verified,
+            })
+    
+    insights = get_outcome_insights(owner)
+    
+    return {
+        "ok": True,
+        "goals": summaries,
+        "insights": insights,
+    }
+
+
+@app.get("/api/personal_intelligence/decompositions/{decomposition_id}")
+async def v18_decomposition_get(request: Request, decomposition_id: str):
+    """Get a specific goal decomposition."""
+    from core.v15 import personal_store
+    owner = _v15_owner(request)
+    decomp = personal_store.get_goal_decomposition(owner, decomposition_id)
+    if not decomp:
+        return {"ok": False, "error": "Decomposition not found"}
+    return {"ok": True, "decomposition": decomp}
+
+
+@app.get("/api/personal_intelligence/milestones/{milestone_id}")
+async def v18_milestone_get(request: Request, milestone_id: str):
+    """Get a specific milestone."""
+    from core.v15 import personal_store
+    owner = _v15_owner(request)
+    ms = personal_store.get_goal_milestone(owner, milestone_id)
+    if not ms:
+        return {"ok": False, "error": "Milestone not found"}
+    return {"ok": True, "milestone": ms}
+
+
+@app.get("/api/personal_intelligence/goals/{goal_id}/decomposition_status")
+async def v18_decomposition_status(request: Request, goal_id: str):
+    """Get decomposition status for a goal."""
+    from core.v15 import personal_store
+    from core.v15.goal_decomposition import GoalDecompositionEngine
+    owner = _v15_owner(request)
+    engine = GoalDecompositionEngine()
+    
+    decomp = personal_store.get_goal_decomposition_by_goal(owner, goal_id)
+    if not decomp:
+        return {"ok": True, "decomposed": False, "message": "Goal not yet decomposed"}
+    
+    progress = engine.get_milestone_progress(owner, goal_id)
+    
+    return {
+        "ok": True,
+        "decomposed": True,
+        "decomposition": decomp,
+        "progress": progress,
+    }
+
+
+# ── V15.2 Controlled Execution & Integrations API ─────────────────────────
+async def v15_pi_task_duration(request: Request, task_id: str, body: V15TaskDurationRequest):
+    """Set estimated duration for a task (owner action)."""
+    from core.v15 import personal_store
+    owner = _v15_owner(request)
+    task = personal_store.get_task(owner, task_id)
+    if not task:
+        return {"ok": False, "error": "task_not_found"}
+    task["estimated_duration_minutes"] = body.estimated_duration_minutes
+    personal_store.set_task(owner, task)
+    return {"ok": True}
+
+
+@app.post("/api/personal_intelligence/goals/{goal_id}/progress")
+async def v15_pi_goal_progress_set(request: Request, goal_id: str, body: V15GoalProgressRequest):
+    """Set progress for a goal (owner action)."""
+    from core.v15 import personal_store
+    owner = _v15_owner(request)
+    goal = personal_store.get_goal(owner, goal_id)
+    if not goal:
+        return {"ok": False, "error": "goal_not_found"}
+    goal["progress"] = max(0.0, min(1.0, float(body.progress)))
+    goal["progress_evidence"] = body.progress_evidence
+    goal["progress_source"] = body.progress_source
+    personal_store.set_goal(owner, goal)
+    return {"ok": True}
+
+
+# ── V15.2 Controlled Execution & Integrations API ─────────────────────────
+
+class V15ExecutionActionRequest(BaseModel):
+    action_id: str
+    category: str
+    description: str
+    target: str
+    parameters: Dict[str, Any] = {}
+    risk: str = "LOW"
+    requires_approval: bool = False
+    verification: str = "NONE"
+    depends_on: List[str] = []
+    expected_result: str = ""
+
+
+class V15PlanRequest(BaseModel):
+    task_id: str
+    objective: str
+    actions: List[V15ExecutionActionRequest]
+    project_id: Optional[str] = None
+
+
+class V15PlanModificationRequest(BaseModel):
+    action: str  # ADD, REMOVE, MODIFY, REORDER
+    action_id: Optional[str] = None
+    new_action: Optional[V15ExecutionActionRequest] = None
+    reason: str = ""
+
+
+def _v152_owner(request: Request) -> str:
+    return str(session_of(request).get("owner_id") or "").strip()[:64]
+
+
+@app.get("/api/personal_intelligence/execution/plans")
+async def v152_execution_plans_list(request: Request):
+    """List all execution plans for the authenticated owner."""
+    from core.v15 import get_execution_engine
+    owner = _v152_owner(request)
+    engine = get_execution_engine()
+    plans = engine.list_plans(owner)
+    return {"ok": True, "plans": [p.to_dict() for p in plans]}
+
+
+@app.post("/api/personal_intelligence/execution/plans")
+async def v152_execution_plans_create(request: Request, body: V15PlanRequest):
+    """Create a new execution plan."""
+    from core.v15 import get_execution_engine
+    from core.v15.execution import ExecutionAction, ActionCategory, RiskLevel, VerificationStrategy
+    owner = _v152_owner(request)
+    engine = get_execution_engine()
+
+    actions = []
+    for a in body.actions:
+        try:
+            actions.append(ExecutionAction(
+                action_id=a.action_id or create_action_id(),
+                category=ActionCategory(a.category),
+                description=a.description,
+                target=a.target,
+                parameters=a.parameters,
+                risk=RiskLevel(a.risk),
+                requires_approval=a.requires_approval,
+                verification=VerificationStrategy(a.verification),
+                depends_on=a.depends_on,
+                expected_result=a.expected_result,
+            ))
+        except Exception as e:
+            return {"ok": False, "error": f"Invalid action: {e}"}
+
+    plan = engine.create_plan(owner, body.task_id, body.objective, actions, body.project_id)
+    return {"ok": True, "plan": plan.to_dict()}
+
+
+@app.get("/api/personal_intelligence/execution/plans/{plan_id}")
+async def v152_execution_plans_get(request: Request, plan_id: str):
+    """Get a specific execution plan."""
+    from core.v15 import get_execution_engine
+    owner = _v152_owner(request)
+    engine = get_execution_engine()
+    plan = engine.get_plan(owner, plan_id)
+    if not plan:
+        return {"ok": False, "error": "Plan not found"}
+    return {"ok": True, "plan": plan.to_dict()}
+
+
+@app.post("/api/personal_intelligence/execution/plans/{plan_id}/validate")
+async def v152_execution_plans_validate(request: Request, plan_id: str):
+    """Validate a plan structure and dependencies."""
+    from core.v15 import get_execution_engine
+    owner = _v152_owner(request)
+    engine = get_execution_engine()
+    valid, errors = engine.validate_plan(owner, plan_id)
+    return {"ok": True, "valid": valid, "errors": errors}
+
+
+@app.post("/api/personal_intelligence/execution/plans/{plan_id}/approve")
+async def v152_execution_plans_approve(request: Request, plan_id: str):
+    """Approve a plan for execution."""
+    from core.v15 import get_execution_engine
+    owner = _v152_owner(request)
+    engine = get_execution_engine()
+    sess = session_of(request)
+    approver_session = str(sess.get("session_id") or "")[:64]
+    ok, msg = engine.approve_plan(owner, plan_id, approver_session)
+    return {"ok": ok, "message": msg}
+
+
+@app.post("/api/personal_intelligence/execution/plans/{plan_id}/reject")
+async def v152_execution_plans_reject(request: Request, plan_id: str):
+    """Reject a plan."""
+    from core.v15 import get_execution_engine
+    owner = _v152_owner(request)
+    engine = get_execution_engine()
+    sess = session_of(request)
+    approver_session = str(sess.get("session_id") or "")[:64]
+    ok, msg = engine.reject_plan(owner, plan_id, approver_session)
+    return {"ok": ok, "message": msg}
+
+
+@app.post("/api/personal_intelligence/execution/plans/{plan_id}/execute")
+async def v152_execution_plans_execute(request: Request, plan_id: str):
+    """Execute an approved plan."""
+    from core.v15 import get_execution_engine
+    from orchestration.executor import ExecutionIdentity
+    owner = _v152_owner(request)
+    engine = get_execution_engine()
+    sess = session_of(request)
+    identity = ExecutionIdentity(
+        owner_id=owner,
+        session_id=str(sess.get("session_id") or "")[:64],
+        computer_session_id="",
+    )
+    result = engine.execute_plan(owner, plan_id, identity)
+    return {"ok": True, "result": result.as_public()}
+
+
+@app.post("/api/personal_intelligence/execution/plans/{plan_id}/modifications")
+async def v152_execution_plans_modify(request: Request, plan_id: str, body: V15PlanModificationRequest):
+    """Request a modification to an active plan."""
+    from core.v15 import get_execution_engine
+    from core.v15.execution import ExecutionAction, ActionCategory, RiskLevel, VerificationStrategy
+    owner = _v152_owner(request)
+    engine = get_execution_engine()
+
+    new_action = None
+    if body.new_action:
+        try:
+            new_action = ExecutionAction(
+                action_id=body.new_action.action_id or create_action_id(),
+                category=ActionCategory(body.new_action.category),
+                description=body.new_action.description,
+                target=body.new_action.target,
+                parameters=body.new_action.parameters,
+                risk=RiskLevel(body.new_action.risk),
+                requires_approval=body.new_action.requires_approval,
+                verification=VerificationStrategy(body.new_action.verification),
+                depends_on=body.new_action.depends_on,
+                expected_result=body.new_action.expected_result,
+            )
+        except Exception as e:
+            return {"ok": False, "error": f"Invalid action: {e}"}
+
+    mod = engine.request_modification(
+        owner, plan_id, body.action, body.action_id, new_action, body.reason
+    )
+    if not mod:
+        return {"ok": False, "error": "Cannot modify plan in current state"}
+    return {"ok": True, "modification": mod.to_dict()}
+
+
+@app.post("/api/personal_intelligence/execution/modifications/{modification_id}/approve")
+async def v152_execution_modifications_approve(request: Request, modification_id: str):
+    """Approve and apply a plan modification."""
+    from core.v15 import get_execution_engine
+    owner = _v152_owner(request)
+    engine = get_execution_engine()
+    ok, msg = engine.approve_modification(owner, modification_id)
+    return {"ok": ok, "message": msg}
+
+
+@app.post("/api/personal_intelligence/execution/modifications/{modification_id}/reject")
+async def v152_execution_modifications_reject(request: Request, modification_id: str):
+    """Reject a plan modification."""
+    from core.v15 import get_execution_engine
+    owner = _v152_owner(request)
+    engine = get_execution_engine()
+    ok, msg = engine.reject_modification(owner, modification_id)
+    return {"ok": ok, "message": msg}
+
+
+@app.get("/api/personal_intelligence/execution/history")
+async def v152_execution_history(request: Request, limit: int = 50):
+    """Get execution history for the authenticated owner."""
+    from core.v15 import get_execution_engine
+    owner = _v152_owner(request)
+    engine = get_execution_engine()
+    history = engine.get_execution_history(owner, limit)
+    return {"ok": True, "history": [r.to_dict() for r in history]}
+
+
+@app.get("/api/personal_intelligence/execution/plans/{plan_id}/modifications")
+async def v152_execution_plan_modifications(request: Request, plan_id: str):
+    """Get modifications for a plan."""
+    from core.v15 import get_execution_engine
+    owner = _v152_owner(request)
+    engine = get_execution_engine()
+    mods = engine.get_plan_modifications(owner, plan_id)
+    return {"ok": True, "modifications": [m.to_dict() for m in mods]}
+
+
+@app.get("/api/personal_intelligence/execution/workspace")
+async def v152_execution_workspace(request: Request):
+    """Get current workspace context (project, git, IDE)."""
+    from core.v15 import get_execution_engine
+    owner = _v152_owner(request)
+    engine = get_execution_engine()
+    context = engine.get_workspace_context(owner)
+    return {"ok": True, "context": context}
+
+
+@app.post("/api/personal_intelligence/execution/workspace/root")
+async def v152_execution_workspace_root(request: Request, body: Dict[str, str]):
+    """Set workspace root for filesystem operations."""
+    from core.v15 import get_execution_engine
+    owner = _v152_owner(request)
+    engine = get_execution_engine()
+    path = body.get("path", "")
+    if not path:
+        return {"ok": False, "error": "path required"}
+    engine.set_workspace_root(owner, path)
+    return {"ok": True, "path": path}
+
+
+@app.post("/api/personal_intelligence/execution/workspace/git")
+async def v152_execution_workspace_git(request: Request, body: Dict[str, str]):
+    """Set git repository for git operations."""
+    from core.v15 import get_execution_engine
+    owner = _v152_owner(request)
+    engine = get_execution_engine()
+    path = body.get("path", "")
+    if not path:
+        return {"ok": False, "error": "path required"}
+    engine.set_git_repo(owner, path)
+    return {"ok": True, "path": path}
+
+
+@app.get("/api/personal_intelligence/execution/verify/{plan_id}")
+async def v152_execution_verify(request: Request, plan_id: str):
+    """Verify execution results for a plan."""
+    from core.v15 import get_execution_engine
+    owner = _v152_owner(request)
+    engine = get_execution_engine()
+    results = engine.verification.verify_plan(owner, plan_id)
+    return {"ok": True, "verification": results}
+
+
+# ── V15.3 Proactive Personal Intelligence API ──────────────────────────
+
+class V153ProactiveInsightFilter(BaseModel):
+    status: Optional[str] = None
+    category: Optional[str] = None
+    limit: int = 50
+
+
+def _v153_proactive_owner(request: Request) -> str:
+    return str(session_of(request).get("owner_id") or "").strip()[:64]
+
+
+@app.get("/api/personal_intelligence/proactive/insights")
+async def v153_proactive_insights(request: Request, status: Optional[str] = None,
+                                   category: Optional[str] = None, limit: int = 50):
+    """List proactive insights for the authenticated owner."""
+    from core.v15 import get_proactive_engine, ProactiveInsight
+    owner = _v153_proactive_owner(request)
+    engine = get_proactive_engine()
+    engine.expire_insights(owner)
+    insights = engine.get_insights(owner, status_filter=status, category_filter=category, limit=limit)
+    return {
+        "ok": True,
+        "insights": [ins.to_dict() for ins in insights],
+        "count": len(insights),
+    }
+
+
+@app.post("/api/personal_intelligence/proactive/insights/{insight_id}/acknowledge")
+async def v153_proactive_acknowledge(request: Request, insight_id: str):
+    """Acknowledge a proactive insight."""
+    from core.v15 import get_proactive_engine
+    owner = _v153_proactive_owner(request)
+    engine = get_proactive_engine()
+    ok = engine.acknowledge_insight(owner, insight_id)
+    return {"ok": ok}
+
+
+@app.post("/api/personal_intelligence/proactive/insights/{insight_id}/dismiss")
+async def v153_proactive_dismiss(request: Request, insight_id: str):
+    """Dismiss a proactive insight."""
+    from core.v15 import get_proactive_engine
+    owner = _v153_proactive_owner(request)
+    engine = get_proactive_engine()
+    ok = engine.dismiss_insight(owner, insight_id)
+    return {"ok": ok}
+
+
+@app.post("/api/personal_intelligence/proactive/insights/{insight_id}/resolve")
+async def v153_proactive_resolve(request: Request, insight_id: str):
+    """Mark a proactive insight as resolved."""
+    from core.v15 import get_proactive_engine
+    owner = _v153_proactive_owner(request)
+    engine = get_proactive_engine()
+    ok = engine.resolve_insight(owner, insight_id)
+    return {"ok": ok}
+
+
+@app.get("/api/personal_intelligence/proactive/briefing/daily")
+async def v153_proactive_daily_briefing(request: Request):
+    """Generate a daily proactive briefing."""
+    from core.v15 import get_proactive_engine
+    owner = _v153_proactive_owner(request)
+    engine = get_proactive_engine()
+    briefing = engine.get_daily_briefing(owner)
+    return {"ok": True, "briefing": briefing.to_dict()}
+
+
+@app.get("/api/personal_intelligence/proactive/briefing/weekly")
+async def v153_proactive_weekly_briefing(request: Request):
+    """Generate a weekly proactive briefing."""
+    from core.v15 import get_proactive_engine
+    owner = _v153_proactive_owner(request)
+    engine = get_proactive_engine()
+    briefing = engine.get_weekly_briefing(owner)
+    return {"ok": True, "briefing": briefing.to_dict()}
+
+
 @app.get("/api/activity/recent")
 async def get_recent_activity(request: Request, limit: int = 10):
     """V14.11: a read-only, deduplicated projection over existing canonical records (task history,
@@ -1105,7 +2052,7 @@ async def converse_without_ask(request: Request):
     if not _allow_public_converse(request, conversation_id):
         return JSONResponse({"ok": False, "error": "conversation_rate_limited"}, status_code=429)
 
-    from core.v14.request_triage import _default_converse, deterministic_answer, triage
+    from core.v14.request_triage import default_converse_result, deterministic_answer, triage
     det = await asyncio.to_thread(deterministic_answer, goal)
     if det is not None:
         security_audit.record("REQUEST_TRIAGE", "ALLOW", det.kind.value, code="DETERMINISTIC", source="converse_no_ask")
@@ -1119,13 +2066,13 @@ async def converse_without_ask(request: Request):
         result = await asyncio.to_thread(
             triage,
             goal,
-            converse=lambda text: _public_converse_reply(_default_converse, text, conversation_id),
+            converse=lambda text: _public_converse_reply(default_converse_result, text, conversation_id),
         )
     finally:
         _PUBLIC_CONVERSE_MODEL_SLOTS.release()
     security_audit.record("REQUEST_TRIAGE", "ALLOW", result.kind.value, code="NO_ASK_CONVERSATION", source="converse_no_ask")
     return {"ok": True, "status": "TRIAGED", "kind": result.kind.value, "response": result.text,
-            "conversation_id": conversation_id}
+            "response_status": result.response_status, "conversation_id": conversation_id}
 
 
 @app.get("/api/conversation/mode")
@@ -1150,6 +2097,12 @@ class PrivateConversationRequest(BaseModel):
     goal: str
     thread_id: str = "default"
     language: str = ""
+    # H1C-S test-only fields. They are ignored unless an in-process synthetic
+    # provider has been installed by a test and the normal ASK/CSRF boundary
+    # plus the additional text/session-bound consent check both succeed.
+    synthetic_provider: str = ""
+    synthetic_model: str = ""
+    synthetic_consent_nonce: str = ""
 
 
 class ConversationDeleteRequest(BaseModel):
@@ -1174,54 +2127,250 @@ class OwnerTimezoneRequest(BaseModel):
     timezone: str = ""
 class PrivateTaskRequest(BaseModel):
     goal: str = ""
+    operation_kind: str = ""
+
+
+# ── V15.0 Personal Intelligence request models ─────────────────────────
+
+class V15ProfileRequest(BaseModel):
+    background: str = ""
+    skills: list = []
+    expertise: list = []
+    work_preferences: list = []
+    interests: list = []
+    responsibilities: list = []
+
+
+class V15GoalRequest(BaseModel):
+    title: str = ""
+    description: str = ""
+    goal_type: str = "SHORT_TERM"
+    priority: str = "MEDIUM"
+    target_date: Optional[str] = None
+    progress: float = 0.0
+    progress_evidence: str = ""
+    related_project_ids: list = []
+    related_task_ids: list = []
+
+
+class V15ProjectRequest(BaseModel):
+    name: str = ""
+    description: str = ""
+    status: str = "ACTIVE"
+    objective: str = ""
+    priority: str = "MEDIUM"
+    domain: str = ""
+    related_goal_ids: list = []
+    task_ids: list = []
+    decision_ids: list = []
+
+
+class V15TaskRequest(BaseModel):
+    description: str = ""
+    source: str = "INFERRED"
+    priority: str = "MEDIUM"
+    status: str = "ACTIVE"
+    deadline: Optional[str] = None
+    dependencies: list = []
+    project_id: Optional[str] = None
+    goal_id: Optional[str] = None
+    completion_evidence: str = ""
+    owner_confirmed: bool = False
+
+
+class V15DecisionRequest(BaseModel):
+    statement: str = ""
+    context: str = ""
+    date: Optional[str] = None
+    project_id: Optional[str] = None
+    alternatives: list = []
+    status: str = "ACTIVE"
+
+
+class V15DateRequest(BaseModel):
+    title: str = ""
+    date: str = ""
+    date_type: str = "DEADLINE"
+    confirmed: bool = False
+    project_id: Optional[str] = None
+    goal_id: Optional[str] = None
+
+
+class V15InsightDismissRequest(BaseModel):
+    insight_id: str = ""
+
 @app.get("/api/owner/timezone")
 async def owner_timezone_get(request: Request):
-    from orchestration.owner_settings import get_timezone
-    return {"ok": True, "timezone": await asyncio.to_thread(get_timezone, str(session_of(request).get("owner_id") or ""))}
+    from orchestration.owner_settings import get_timezone_result
+    zone, status = await asyncio.to_thread(get_timezone_result, str(session_of(request).get("owner_id") or ""))
+    if status != "OK":
+        return JSONResponse({"ok": False, "status": status, "response": "Timezone storage is temporarily unavailable."}, status_code=503)
+    return {"ok": True, "timezone": zone}
 @app.post("/api/owner/timezone")
 async def owner_timezone_set(request: Request, body: OwnerTimezoneRequest):
     from orchestration.owner_settings import set_timezone
     ok, code = await asyncio.to_thread(set_timezone, str(session_of(request).get("owner_id") or ""), body.timezone)
-    return JSONResponse({"ok": ok, "status": code}, status_code=200 if ok else 400)
+    if ok:
+        return {"ok": True, "status": code}
+    if code in {"STORE_UNAVAILABLE", "STORE_FAILED"}:
+        return JSONResponse({"ok": False, "status": code, "response": "Timezone storage is temporarily unavailable."}, status_code=503)
+    return JSONResponse({"ok": False, "status": code}, status_code=400)
 @app.post("/api/private/tasks")
 async def private_task_create(request: Request, body: PrivateTaskRequest):
     owner=str(session_of(request).get("owner_id") or "")[:64]; goal=str(body.goal or "").strip()[:500]
     if not owner or not goal: raise HTTPException(status_code=400, detail="invalid task")
-    task=task_engine.create_task(goal, "QUERY")
-    from orchestration.owner_tasks import bind
-    if not bind(owner, task.task_id):
-        task_engine.cancel_task(task.task_id, reason="owner binding failed")
+    operation = str(getattr(body, "operation_kind", "") or "").strip().upper()
+    if operation not in {"", "WORK_CONTEXT_SNAPSHOT", "OWNER_MEMORY_INDEX", "PROJECT_REVIEW"}:
+        raise HTTPException(status_code=400, detail="Unsupported private task operation")
+    from orchestration.owner_tasks import create_owner_task
+    task = await asyncio.to_thread(create_owner_task, owner, goal, operation) if operation else await asyncio.to_thread(create_owner_task, owner, goal)
+    if not task:
         return JSONResponse({"ok":False,"error":"task_not_created"},status_code=503)
-    # A newly created private task must survive a dashboard restart even before
-    # any later approval/cancellation transition writes its first checkpoint.
-    task_engine._save_checkpoint(task)
-    return {"ok":True,"task_id":task.task_id,"status":"CREATED","response":"Task created; no work was executed."}
+    return {"ok":True,"task_id":task["task_id"],"status":"CREATED","response":"Task created; no work was executed."}
 def _private_owned_task(request: Request, task_id: str):
-    from orchestration.owner_tasks import owns
+    from orchestration.owner_tasks import get_owner_task
     owner=str(session_of(request).get("owner_id") or "")[:64]
-    if not owns(owner, task_id): raise HTTPException(status_code=404, detail="Task not found")
+    record = get_owner_task(owner, task_id)
+    if not record: raise HTTPException(status_code=404, detail="Task not found")
+    if record.get("task_kind") == "OWNER_RECORD":
+        return record
+    # Only pre-existing, explicitly owner-bound engine records reach here.
+    # Unbound process-global tasks remain quarantined.
     task=task_engine.get_task_by_id(task_id)
     if not task: raise HTTPException(status_code=404, detail="Task not found")
     return task
+def _private_task_public(request: Request, task):
+    """Project one owner-bound task without mutating the global TaskEngine object."""
+    if isinstance(task, dict):
+        return {"task_id": task["task_id"], "goal": str(task.get("goal") or ""),
+                "status": str(task.get("status") or "CREATED"), "progress": 0,
+                "current_step": "No work has been started.", "created_at": task.get("created_at"),
+                "duration_ms": 0.0, "tools_used": [],
+                "operation_kind": str(task.get("operation_kind") or ""),
+                "operation_result": task.get("operation_result")}
+    from core.task_engine import task_dict_to_public_dict
+    from orchestration.owner_tasks import lifecycle_state
+    projected = task_dict_to_public_dict(task.to_dict())
+    owner = str(session_of(request).get("owner_id") or "")[:64]
+    state = lifecycle_state(owner, task.task_id)
+    if projected is not None and state in {"COMPLETED", "CANCELLED"}:
+        projected["status"] = state
+    return projected
 @app.get("/api/private/tasks")
 async def private_task_list(request: Request):
-    from orchestration.owner_tasks import list_ids
-    from core.task_engine import task_dict_to_public_dict
+    from orchestration.owner_tasks import list_owner_tasks_result
     owner=str(session_of(request).get("owner_id") or "")[:64]
-    return {"ok":True,"tasks":[task_dict_to_public_dict(t.to_dict()) for tid in await asyncio.to_thread(list_ids,owner) if (t:=task_engine.get_task_by_id(tid))]}
+    records, storage_status = await asyncio.to_thread(list_owner_tasks_result, owner)
+    if storage_status != "OK":
+        return JSONResponse({"ok": False, "error": "task_storage_unavailable"}, status_code=503)
+    tasks=[]
+    for record in records:
+        if record.get("task_kind") == "OWNER_RECORD":
+            tasks.append(_private_task_public(request, record))
+        elif (task := task_engine.get_task_by_id(record["task_id"])) is not None:
+            tasks.append(_private_task_public(request, task))
+    return {"ok":True,"tasks":tasks}
 @app.get("/api/private/tasks/{task_id}")
 async def private_task_get(request: Request, task_id: str):
-    from core.task_engine import task_dict_to_public_dict
-    return {"ok":True,"task":task_dict_to_public_dict(_private_owned_task(request,task_id).to_dict())}
+    return {"ok":True,"task":_private_task_public(request, _private_owned_task(request,task_id))}
+@app.post("/api/private/tasks/{task_id}/execute-readonly")
+async def private_task_execute_readonly(request: Request, task_id: str):
+    """Execute exactly one stored, read-only private task capability.
+
+    The URL identifies the already owner-bound record; request data cannot add
+    a tool, path, command, or action.  This route never invokes TaskEngine.
+    """
+    task = _private_owned_task(request, task_id)
+    if not isinstance(task, dict) or task.get("task_kind") != "OWNER_RECORD":
+        raise HTTPException(status_code=404, detail="Private task not found")
+    operation = str(task.get("operation_kind") or "")
+    if operation not in {"WORK_CONTEXT_SNAPSHOT", "OWNER_MEMORY_INDEX", "PROJECT_REVIEW"}:
+        raise HTTPException(status_code=409, detail="This task has no executable read-only operation")
+    owner = str(session_of(request).get("owner_id") or "")[:64]
+    from orchestration.owner_tasks import claim_readonly_operation, finish_readonly_operation, get_owner_task, release_readonly_operation
+    if task.get("lifecycle_state") == "COMPLETED":
+        return {"ok": True, "status": "COMPLETED", "result": task.get("operation_result"), "replayed": True}
+    if not await asyncio.to_thread(claim_readonly_operation, owner, task_id):
+        current = await asyncio.to_thread(get_owner_task, owner, task_id)
+        if current and current.get("lifecycle_state") == "COMPLETED":
+            return {"ok": True, "status": "COMPLETED", "result": current.get("operation_result"), "replayed": True}
+        raise HTTPException(status_code=409, detail="Task operation is unavailable")
+    try:
+        if operation == "WORK_CONTEXT_SNAPSHOT":
+            from core.v14.work_context import get_work_context_store, refresh_from_ide, reliable_project
+            if (os.getenv("DOOM_DASHBOARD_TEST_MODE") == "1"
+                    and os.getenv("DOOM_HARNESS_FAIL_READONLY_OPERATION") == "1"):
+                raise RuntimeError("harness read-only failure fixture")
+            await asyncio.to_thread(refresh_from_ide)
+            snapshot = get_work_context_store().snapshot()
+            result = json.dumps({"work_context": snapshot.as_dict(), "reliable_project": reliable_project(snapshot)}, ensure_ascii=False)
+        elif operation == "OWNER_MEMORY_INDEX":
+            # This is a bounded projection of only the authenticated owner's
+            # explicitly saved facts, not transcript search or a general tool.
+            from orchestration.conversation.personal_memory import list_personal_memories
+            rows = await asyncio.to_thread(list_personal_memories, owner, limit=10)
+            result = json.dumps({"saved_facts": [
+                {"fact_key": str(row.fact_key)[:128], "content": str(row.content)[:500]}
+                for row in rows
+            ]}, ensure_ascii=False)
+        else:
+            # A fixed aggregate of existing owner reads and configured Git
+            # status.  It cannot receive a path, command, or model-selected
+            # stage through this endpoint.
+            from orchestration.project_review import build_project_review
+            session_key = str(session_of(request).get("session_id_hash") or "").strip()[:64]
+            text, review_status = await asyncio.to_thread(build_project_review, owner, session_key)
+            if review_status in {"IDENTITY_REQUIRED", "FACT_STORAGE_UNAVAILABLE", "TASK_STORAGE_UNAVAILABLE"}:
+                raise RuntimeError("project review source unavailable")
+            result = json.dumps({"status": review_status, "summary": text}, ensure_ascii=False)
+    except Exception:
+        # Do not expose internal failure details or claim an outcome.
+        await asyncio.to_thread(release_readonly_operation, owner, task_id)
+        raise HTTPException(status_code=503, detail="Read-only task operation failed")
+    if not await asyncio.to_thread(finish_readonly_operation, owner, task_id, result):
+        raise HTTPException(status_code=503, detail="Task result was not stored")
+    return {"ok": True, "status": "COMPLETED", "result": result, "replayed": False}
+@app.post("/api/private/tasks/{task_id}/complete")
+async def private_task_complete(request: Request, task_id: str):
+    task = _private_owned_task(request, task_id)
+    # Completion is a durable owner acknowledgement only for a task that never
+    # entered execution or the approval lifecycle.  It cannot execute, resume,
+    # approve, or alter the engine's global active task.
+    if isinstance(task, dict):
+        eligible = task.get("lifecycle_state") == "OPEN"
+    else:
+        eligible = task.status == TaskStatus.CREATED and not task.pending_tool_call
+    if not eligible:
+        raise HTTPException(status_code=409, detail="Only an unstarted private task can be marked complete")
+    from orchestration.owner_tasks import mark_completed
+    owner = str(session_of(request).get("owner_id") or "")[:64]
+    task_key = task["task_id"] if isinstance(task, dict) else task.task_id
+    if not await asyncio.to_thread(mark_completed, owner, task_key):
+        raise HTTPException(status_code=409, detail="Task was not marked complete")
+    return {"ok":True,"status":"COMPLETED","response":"Task marked complete. No work was executed."}
 @app.post("/api/private/tasks/{task_id}/cancel")
 async def private_task_cancel(request: Request, task_id: str):
-    task=_private_owned_task(request,task_id); task_engine.cancel_task(task.task_id,reason="Owner cancellation")
-    from orchestration.owner_tasks import release_natural_goal
-    release_natural_goal(str(session_of(request).get("owner_id") or ""), task.task_id)
+    task=_private_owned_task(request,task_id)
+    from orchestration.owner_tasks import lifecycle_state, mark_cancelled, release_natural_goal
+    owner = str(session_of(request).get("owner_id") or "")[:64]
+    task_key = task["task_id"] if isinstance(task, dict) else task.task_id
+    if lifecycle_state(owner, task_key) != "OPEN":
+        raise HTTPException(status_code=409, detail="Task is already terminal")
+    if isinstance(task, dict):
+        cancelled = True
+    else:
+        cancelled = task_engine.cancel_task(task_key,reason="Owner cancellation") is not None
+    if not cancelled:
+        raise HTTPException(status_code=409, detail="Task was not cancelled")
+    if not mark_cancelled(owner, task_key):
+        raise HTTPException(status_code=409, detail="Task cancellation was not recorded")
+    release_natural_goal(owner, task_key)
     return {"ok":True,"status":"CANCELLED"}
 @app.post("/api/private/tasks/{task_id}/resume")
 async def private_task_resume(request: Request, task_id: str):
     task=_private_owned_task(request,task_id)
+    if isinstance(task, dict):
+        raise HTTPException(status_code=409, detail="Private task execution and resume are not available")
     # ``TaskEngine.resume_task`` accepts any in-memory task and would turn a
     # newly-created task into RUNNING even though no checkpoint exists.  The
     # private API is intentionally a checkpoint-restoration control, not an
@@ -1235,6 +2384,8 @@ async def private_task_resume(request: Request, task_id: str):
 @app.post("/api/private/tasks/{task_id}/approve")
 async def private_task_approve(request: Request, task_id: str):
     task=_private_owned_task(request,task_id)
+    if isinstance(task, dict):
+        raise HTTPException(status_code=404,detail="No pending approval")
     if task.status != TaskStatus.WAITING_FOR_APPROVAL or not task.pending_tool_call:
         raise HTTPException(status_code=404,detail="No pending approval")
     sess=session_of(request); token=task.pending_tool_call.get("operation_token")
@@ -1244,6 +2395,8 @@ async def private_task_approve(request: Request, task_id: str):
 @app.post("/api/private/tasks/{task_id}/reject")
 async def private_task_reject(request: Request, task_id: str):
     task=_private_owned_task(request,task_id)
+    if isinstance(task, dict):
+        raise HTTPException(status_code=404,detail="No pending approval")
     if task.status != TaskStatus.WAITING_FOR_APPROVAL or not task.pending_tool_call:
         raise HTTPException(status_code=404,detail="No pending approval")
     task_engine.cancel_task(task.task_id,reason="Owner rejected pending task")
@@ -1282,6 +2435,10 @@ async def private_pending_approval_fixture(request: Request):
 
 @app.post("/api/conversation/private")
 async def private_conversation(request: Request, body: PrivateConversationRequest):
+    # H1A uses a process-local, high-resolution monotonic clock only.  It does
+    # not identify the owner or retain conversation content.
+    from orchestration.conversation.private_latency import monotonic_ms
+    request_started = monotonic_ms()
     """Authenticated owner conversation with bounded durable transcript context.
 
     Unlike the public /api/converse route, owner identity comes only from the
@@ -1292,10 +2449,23 @@ async def private_conversation(request: Request, body: PrivateConversationReques
     goal = str(body.goal or "").strip()
     if not owner or not goal:
         return JSONResponse({"ok": False, "error": "invalid_conversation_request"}, status_code=400)
+
+    async def _persist(reply: str) -> bool:
+        # Deterministic answers are still part of the conversation. Recording
+        # them preserves multi-turn continuity without creating personal facts.
+        from orchestration.conversation.durable_history import record_exchange
+        try:
+            return await asyncio.to_thread(
+                record_exchange, owner, goal, reply, channel="dashboard_text",
+                language=str(body.language or ""), thread_id=str(body.thread_id or "default"),
+            )
+        except Exception:
+            return False
+
     # Deterministic, owner-authenticated transcript controls. They never touch
     # explicit personal facts. The global delete phrase is deliberately exact.
     low_goal = goal.casefold()
-    from orchestration.conversation.durable_history import delete_all, delete_thread, list_exchanges
+    from orchestration.conversation.durable_history import delete_all, delete_thread, list_exchanges_result
     if goal == "DELETE ALL DOOM CONVERSATION HISTORY":
         count = await asyncio.to_thread(delete_all, owner)
         if count < 0:
@@ -1303,8 +2473,56 @@ async def private_conversation(request: Request, body: PrivateConversationReques
         return {"ok": True, "status": "HISTORY_DELETED", "kind": "CONVERSATION_HISTORY",
                 "response": f"Deleted {count} conversation transcript turn(s). Explicit saved memories were not changed.",
                 "transcript_persisted": False}
+    # An explicit owner request is the only natural-language route that may
+    # write a personal fact. The existing store validates sensitive content,
+    # owner scope, size, deduplication/update semantics, and durable commit.
+    # Ordinary conversation can never create memory implicitly.
+    from orchestration.conversation.personal_memory import is_explicit_memory_write_request, save_personal_memory
+    if is_explicit_memory_write_request(goal):
+        saved_memory, memory_code, memory_text = await asyncio.to_thread(save_personal_memory, owner, goal)
+        return {"ok": bool(saved_memory), "status": f"MEMORY_{memory_code}", "kind": "MEMORY_WRITE",
+                "response": memory_text, "transcript_persisted": False}
+    # A small factual conversational layer handles only claims that can be
+    # verified locally (saved owner name, DOOM's identity and execution
+    # boundary, language/support boundaries, input-origin truthfulness, and
+    # ambiguous destructive wording). It does not create memory or replace
+    # normal conversation with templates.
+    from orchestration.conversation.conversation_intelligence import answer_grounded_conversation
+    try:
+        grounded = await asyncio.to_thread(answer_grounded_conversation, owner, goal)
+    except Exception:
+        # Grounded facts are an enhancement, never a reason to drop a valid
+        # conversational turn into an error response.
+        grounded = None
+    if grounded is not None:
+        kind, text = grounded
+        persisted = await _persist(text)
+        return {"ok": True, "status": "GROUNDED_CONVERSATION", "kind": kind,
+                "response": text, "transcript_persisted": bool(persisted)}
+    # A generic model has no authoritative source for claims about DOOM's own
+    # active providers, execution authority, or integrations. Keep this narrow,
+    # authenticated, read-only path before model/history assembly so stored
+    # text cannot steer a system self-description. General questions about a
+    # technology (for example, Alibaba Cloud) still use normal conversation.
+    from orchestration.conversation.runtime_self_knowledge import (
+        answer_runtime_self_knowledge, is_runtime_self_knowledge_request,
+    )
+    if is_runtime_self_knowledge_request(goal):
+        try:
+            text = await asyncio.to_thread(answer_runtime_self_knowledge, goal)
+        except Exception:
+            text = (
+                "I can't inspect my runtime state reliably right now, so I won't guess about "
+                "my provider, model, capabilities, or execution authority."
+            )
+        persisted = await _persist(text)
+        return {"ok": True, "status": "RUNTIME_SELF_KNOWLEDGE", "kind": "SELF_KNOWLEDGE",
+                "response": text, "transcript_persisted": bool(persisted)}
     if low_goal in {"show my conversation history", "show recent conversation history", "list conversation history"}:
-        rows = await asyncio.to_thread(list_exchanges, owner, thread_id=str(body.thread_id or "default"), limit=10)
+        rows, history_status = await asyncio.to_thread(list_exchanges_result, owner, thread_id=str(body.thread_id or "default"), limit=10)
+        if history_status != "OK":
+            return JSONResponse({"ok": False, "error": "history_storage_unavailable",
+                                 "response": "Private conversation storage is temporarily unavailable. No history was returned."}, status_code=503)
         if not rows:
             text = "No durable conversation transcript is stored for this thread."
         else:
@@ -1312,43 +2530,219 @@ async def private_conversation(request: Request, body: PrivateConversationReques
                 f"- You: {row.user_text}\n  DOOM: {row.assistant_text}" for row in rows
             )
         return {"ok": True, "status": "HISTORY_LIST", "kind": "CONVERSATION_HISTORY", "response": text[:4000], "transcript_persisted": False}
+    # This exact private-chat command composes existing owner-scoped local
+    # evidence deterministically.  It is deliberately unavailable on the
+    # public route and never calls a model or an execution capability.
+    from orchestration.private_brief import (
+        build_next_step_recommendation, build_private_brief_result, build_saved_fact_list_result,
+        is_next_step_request, is_private_brief_request, is_saved_fact_list_request,
+    )
+    if is_saved_fact_list_request(goal):
+        text, memory_status = await asyncio.to_thread(build_saved_fact_list_result, owner)
+        if memory_status != "OK":
+            return JSONResponse({"ok": False, "error": "memory_storage_unavailable",
+                                 "response": "Saved-fact storage is temporarily unavailable. No facts were returned."}, status_code=503)
+        from orchestration.conversation.durable_history import record_exchange
+        persisted = await asyncio.to_thread(
+            record_exchange, owner, goal, text, channel="dashboard_text",
+            language=str(body.language or ""), thread_id=str(body.thread_id or "default"),
+        )
+        return {"ok": True, "status": "MEMORY_LIST", "kind": "MEMORY_READ",
+                "response": text, "transcript_persisted": bool(persisted)}
+    if is_private_brief_request(goal):
+        text, brief_status = await asyncio.to_thread(build_private_brief_result, owner)
+        if brief_status != "OK":
+            return JSONResponse({"ok": False, "error": "project_storage_unavailable",
+                                 "response": "Project information is temporarily unavailable. No project summary was returned."}, status_code=503)
+        from orchestration.conversation.durable_history import record_exchange
+        persisted = await asyncio.to_thread(
+            record_exchange, owner, goal, text, channel="dashboard_text",
+            language=str(body.language or ""), thread_id=str(body.thread_id or "default"),
+        )
+        return {"ok": True, "status": "PRIVATE_BRIEF", "kind": "PROJECT_KNOWLEDGE",
+                "response": text, "transcript_persisted": bool(persisted)}
+    if is_next_step_request(goal):
+        text, recommendation_status = await asyncio.to_thread(build_next_step_recommendation, owner)
+        if recommendation_status != "OK":
+            return JSONResponse({"ok": False, "error": "project_storage_unavailable",
+                                 "response": "Project information is temporarily unavailable. No recommendation was returned."}, status_code=503)
+        return {"ok": True, "status": "PROJECT_NEXT_STEP", "kind": "PROJECT_KNOWLEDGE",
+                "response": text, "transcript_persisted": False}
+    # Fixed, authenticated, read-only aggregation. It is intentionally before
+    # model/task parsing: neither a model nor client text selects a connector,
+    # path, command, or next workflow stage.
+    from orchestration.project_review import build_project_review, is_project_review_request
+    if is_project_review_request(goal):
+        session_key = str(session_of(request).get("session_id_hash") or "").strip()[:64]
+        from orchestration.owner_tasks import cancel_stale_readonly_operation, claim_natural_goal, claim_readonly_operation, create_owner_task, finish_readonly_operation, get_owner_task, mark_cancelled, release_natural_goal, release_readonly_operation
+        review_task = await asyncio.to_thread(create_owner_task, owner, goal, "PROJECT_REVIEW")
+        if not review_task:
+            return JSONResponse({"ok": False, "error": "project_review_unavailable",
+                                 "response": "The read-only project review could not be prepared."}, status_code=503)
+        claimed, existing_id = await asyncio.to_thread(claim_natural_goal, owner, goal, review_task["task_id"])
+        if not claimed:
+            # The just-created inert row lost its duplicate claim. Marking it
+            # cancelled preserves the existing task-store lifecycle and avoids
+            # a later accidental execution; it never calls TaskEngine.
+            await asyncio.to_thread(mark_cancelled, owner, review_task["task_id"])
+            existing = await asyncio.to_thread(get_owner_task, owner, existing_id)
+            if not existing or existing.get("operation_kind") != "PROJECT_REVIEW":
+                return JSONResponse({"ok": False, "error": "project_review_unavailable",
+                                     "response": "Project review recovery is unavailable. No summary was inferred."}, status_code=503)
+            if existing.get("lifecycle_state") == "COMPLETED":
+                try:
+                    cached = json.loads(str(existing.get("operation_result") or ""))
+                    text = str(cached.get("summary") or "")[:4000]
+                    status = str(cached.get("status") or "PROJECT_REVIEW_COMPLETE")[:64]
+                except (TypeError, ValueError, AttributeError):
+                    text, status = "", "PROJECT_REVIEW_UNTRUSTWORTHY"
+                if text:
+                    return {"ok": True, "status": status, "kind": "PROJECT_REVIEW", "response": text,
+                            "transcript_persisted": False, "workflow_persisted": True, "recovered": True}
+                return JSONResponse({"ok": False, "error": "project_review_untrustworthy",
+                                     "response": "The stored project-review result is incomplete. No replacement review was started."}, status_code=409)
+            # A crash can leave a durable RUNNING row.  Only this new explicit
+            # authenticated request may retire a stale row; startup never does
+            # it and a recent active request remains protected from duplication.
+            stale = await asyncio.to_thread(cancel_stale_readonly_operation, owner, existing_id, "PROJECT_REVIEW")
+            if stale:
+                await asyncio.to_thread(release_natural_goal, owner, existing_id)
+                claimed, _ = await asyncio.to_thread(claim_natural_goal, owner, goal, review_task["task_id"])
+                if claimed:
+                    try:
+                        if not await asyncio.to_thread(claim_readonly_operation, owner, review_task["task_id"]):
+                            raise RuntimeError("retry claim failed")
+                        text, review_status = await asyncio.wait_for(asyncio.to_thread(build_project_review, owner, session_key), timeout=12)
+                        if review_status in {"IDENTITY_REQUIRED", "FACT_STORAGE_UNAVAILABLE", "TASK_STORAGE_UNAVAILABLE"}:
+                            raise RuntimeError("retry source unavailable")
+                        result = json.dumps({"status": review_status, "summary": text}, ensure_ascii=False)
+                        if not await asyncio.to_thread(finish_readonly_operation, owner, review_task["task_id"], result):
+                            raise RuntimeError("retry result unavailable")
+                        return {"ok": True, "status": review_status, "kind": "PROJECT_REVIEW", "response": text,
+                                "transcript_persisted": False, "workflow_persisted": True, "recovered": False, "retried": True}
+                    except Exception:
+                        await asyncio.to_thread(release_readonly_operation, owner, review_task["task_id"])
+                        await asyncio.to_thread(mark_cancelled, owner, review_task["task_id"])
+                        await asyncio.to_thread(release_natural_goal, owner, review_task["task_id"])
+                        return JSONResponse({"ok": False, "error": "project_review_retry_unavailable",
+                                             "response": "The interrupted project review could not be retried safely. No summary was returned."}, status_code=503)
+            return {"ok": False, "status": "PROJECT_REVIEW_IN_PROGRESS", "kind": "PROJECT_REVIEW",
+                    "response": "A matching read-only project review is still pending or could not be safely recovered. No duplicate review was started.",
+                    "transcript_persisted": False, "workflow_persisted": True}
+        try:
+            if not await asyncio.to_thread(claim_readonly_operation, owner, review_task["task_id"]):
+                raise RuntimeError("project review claim failed")
+            text, review_status = await asyncio.wait_for(
+                asyncio.to_thread(build_project_review, owner, session_key), timeout=12)
+            if review_status in {"IDENTITY_REQUIRED", "FACT_STORAGE_UNAVAILABLE", "TASK_STORAGE_UNAVAILABLE"}:
+                raise RuntimeError("project review source unavailable")
+            result = json.dumps({"status": review_status, "summary": text}, ensure_ascii=False)
+            if not await asyncio.to_thread(finish_readonly_operation, owner, review_task["task_id"], result):
+                return JSONResponse({"ok": False, "error": "project_review_result_unavailable",
+                                     "response": "Project review completed but its durable result was not recorded. No summary was returned."}, status_code=503)
+        except asyncio.TimeoutError:
+            await asyncio.to_thread(release_readonly_operation, owner, review_task["task_id"])
+            await asyncio.to_thread(mark_cancelled, owner, review_task["task_id"])
+            await asyncio.to_thread(release_natural_goal, owner, review_task["task_id"])
+            return JSONResponse({"ok": False, "error": "project_review_timed_out",
+                                 "response": "The read-only project review timed out. No summary was inferred."}, status_code=503)
+        except Exception:
+            await asyncio.to_thread(release_readonly_operation, owner, review_task["task_id"])
+            await asyncio.to_thread(mark_cancelled, owner, review_task["task_id"])
+            await asyncio.to_thread(release_natural_goal, owner, review_task["task_id"])
+            return JSONResponse({"ok": False, "error": "project_review_unavailable",
+                                 "response": "Project information is temporarily unavailable. No summary was returned."}, status_code=503)
+        return {"ok": True, "status": review_status, "kind": "PROJECT_REVIEW", "response": text,
+                "transcript_persisted": False, "workflow_persisted": True, "recovered": False}
     # Task chat is intentionally read-only until durable duplicate/replay
     # semantics for natural mutations are implemented.  Direct task IDs still
     # pass through the same registry ownership gate as the private task API.
     from orchestration.natural_tasks import parse_task_query
     task_query, requested_task_id = parse_task_query(goal)
+    if task_query == "CONTINUE":
+        # Recovery is a durable, owner-scoped read only.  In particular, an
+        # untrusted/missing store is not equivalent to having no prior task,
+        # and this natural-language request never resumes or re-plans work.
+        from orchestration.owner_tasks import list_owner_tasks_result
+        durable_rows, task_status = await asyncio.to_thread(list_owner_tasks_result, owner, limit=30)
+        if task_status != "OK":
+            return JSONResponse({"ok": False, "error": "task_storage_unavailable",
+                                 "response": "Private task storage is temporarily unavailable. No task was resumed."}, status_code=503)
+        previous = next((row for row in durable_rows if str(row.get("lifecycle_state") or "") == "OPEN"), None)
+        if previous is None:
+            return {"ok": True, "status": "TASK_CONTINUATION_UNAVAILABLE", "kind": "TASK",
+                    "response": "I could not find an unfinished private task to continue. Nothing was executed.",
+                    "transcript_persisted": False}
+        task_id = str(previous.get("task_id") or "")[:96]
+        task_goal = str(previous.get("goal") or "").strip()[:500]
+        return {"ok": True, "status": "TASK_CONTINUATION_CONTEXT", "kind": "TASK", "task_id": task_id,
+                "response": f"Your most recent unfinished private task is {task_id}: {task_goal}. It remains unstarted; no work was resumed. Use a supported, explicitly approved workflow to execute work.",
+                "transcript_persisted": False}
     if task_query == "CREATE":
-        task = task_engine.create_task(requested_task_id, "QUERY")
-        from orchestration.owner_tasks import bind, claim_natural_goal
-        if not bind(owner, task.task_id):
-            task_engine.cancel_task(task.task_id, reason="owner binding failed")
+        from orchestration.owner_tasks import create_owner_task, claim_natural_goal, mark_cancelled
+        task = await asyncio.to_thread(create_owner_task, owner, requested_task_id)
+        if not task:
             return JSONResponse({"ok": False, "error": "task_not_created"}, status_code=503)
-        task_engine._save_checkpoint(task)
-        claimed, existing_task_id = await asyncio.to_thread(claim_natural_goal, owner, requested_task_id, task.task_id)
+        task_id = task["task_id"]
+        claimed, existing_task_id = await asyncio.to_thread(claim_natural_goal, owner, requested_task_id, task_id)
         if not claimed:
-            task_engine.cancel_task(task.task_id, reason="duplicate natural task request")
+            await asyncio.to_thread(mark_cancelled, owner, task_id)
             if not existing_task_id:
                 return JSONResponse({"ok": False, "error": "task_not_created"}, status_code=503)
             return {"ok": True, "status": "TASK_DUPLICATE", "kind": "TASK",
                     "response": "An active task with the same request already exists. Nothing new was created.",
                     "task_id": existing_task_id, "transcript_persisted": False}
-        return {"ok": True, "status": "TASK_CREATED", "kind": "TASK", "task_id": task.task_id,
+        return {"ok": True, "status": "TASK_CREATED", "kind": "TASK", "task_id": task_id,
                 "response": "Task created; no work was executed.", "transcript_persisted": False}
     if task_query == "CANCEL":
         try:
             task = _private_owned_task(request, requested_task_id)
         except HTTPException:
             return {"ok": True, "status": "TASK_NOT_FOUND", "kind": "TASK", "response": "I could not find an accessible private task with that ID. Nothing was changed.", "transcript_persisted": False}
-        if task.status in {TaskStatus.CANCELLED, TaskStatus.COMPLETED}:
+        from orchestration.owner_tasks import lifecycle_state, mark_cancelled
+        task_id = task["task_id"] if isinstance(task, dict) else task.task_id
+        terminal = task.get("lifecycle_state") != "OPEN" if isinstance(task, dict) else task.status in {TaskStatus.CANCELLED, TaskStatus.COMPLETED}
+        if lifecycle_state(owner, task_id) != "OPEN" or terminal:
             return {"ok": True, "status": "TASK_NOT_CANCELLABLE", "kind": "TASK", "response": "That task is already terminal. Nothing was changed.", "transcript_persisted": False}
-        cancelled = task_engine.cancel_task(task.task_id, reason="Owner natural cancellation")
-        if cancelled is None:
+        cancelled = True if isinstance(task, dict) else task_engine.cancel_task(task_id, reason="Owner natural cancellation") is not None
+        if not cancelled:
             return JSONResponse({"ok": False, "error": "task_cancel_failed"}, status_code=503)
         from orchestration.owner_tasks import release_natural_goal
-        await asyncio.to_thread(release_natural_goal, owner, task.task_id)
-        return {"ok": True, "status": "TASK_CANCELLED", "kind": "TASK", "task_id": task.task_id,
+        if not await asyncio.to_thread(mark_cancelled, owner, task_id):
+            return JSONResponse({"ok": False, "error": "task_cancel_not_recorded"}, status_code=503)
+        await asyncio.to_thread(release_natural_goal, owner, task_id)
+        return {"ok": True, "status": "TASK_CANCELLED", "kind": "TASK", "task_id": task_id,
                 "response": "Task cancelled. No work was executed.", "transcript_persisted": False}
+    if task_query == "COMPLETE":
+        try:
+            task = _private_owned_task(request, requested_task_id)
+        except HTTPException:
+            return {"ok": True, "status": "TASK_NOT_FOUND", "kind": "TASK", "response": "I could not find an accessible private task with that ID. Nothing was changed.", "transcript_persisted": False}
+        eligible = task.get("lifecycle_state") == "OPEN" if isinstance(task, dict) else task.status == TaskStatus.CREATED and not task.pending_tool_call
+        if not eligible:
+            return {"ok": True, "status": "TASK_NOT_COMPLETABLE", "kind": "TASK", "response": "Only an unstarted private task can be marked complete. Nothing was changed.", "transcript_persisted": False}
+        from orchestration.owner_tasks import mark_completed
+        task_id = task["task_id"] if isinstance(task, dict) else task.task_id
+        if not await asyncio.to_thread(mark_completed, owner, task_id):
+            return {"ok": True, "status": "TASK_NOT_COMPLETABLE", "kind": "TASK", "response": "That task is already terminal or unavailable. Nothing was changed.", "transcript_persisted": False}
+        return {"ok": True, "status": "TASK_COMPLETED", "kind": "TASK", "task_id": task_id,
+                "response": "Task marked complete. No work was executed.", "transcript_persisted": False}
     if task_query == "LIST":
+        from orchestration.owner_tasks import list_owner_tasks_result
+        durable_rows, task_status = await asyncio.to_thread(list_owner_tasks_result, owner, limit=30)
+        if task_status != "OK":
+            return JSONResponse({"ok": False, "error": "task_storage_unavailable",
+                                 "response": "Private task storage is temporarily unavailable. No task list was returned."}, status_code=503)
+        task_rows = []
+        for record in durable_rows:
+            if record.get("task_kind") == "OWNER_RECORD":
+                task_rows.append("- {}: {} - {}".format(record["task_id"], record["status"], record.get("goal") or ""))
+            else:
+                legacy = task_engine.get_task_by_id(record["task_id"])
+                if legacy is not None:
+                    task_rows.append("- {}: {} - {}".format(legacy.task_id, legacy.status.value, legacy.goal))
+        text = "You have no available private tasks." if not task_rows else "Your private tasks:\n" + "\n".join(task_rows[:20])
+        return {"ok": True, "status": "TASK_LIST", "kind": "TASK", "response": text[:4000], "transcript_persisted": False}
         from orchestration.owner_tasks import list_ids
         task_rows = []
         for task_id in await asyncio.to_thread(list_ids, owner):
@@ -1362,15 +2756,24 @@ async def private_conversation(request: Request, body: PrivateConversationReques
             task = _private_owned_task(request, requested_task_id)
         except HTTPException:
             return {"ok": True, "status": "TASK_NOT_FOUND", "kind": "TASK", "response": "I could not find an accessible private task with that ID.", "transcript_persisted": False}
+        if isinstance(task, dict):
+            return {"ok": True, "status": "TASK_STATUS", "kind": "TASK",
+                    "response": f"Task {task['task_id']} is {task['status']}. No work was executed.",
+                    "transcript_persisted": False}
+        from orchestration.owner_tasks import lifecycle_state
+        owner_state = lifecycle_state(owner, task.task_id) or task.status.value
         return {"ok": True, "status": "TASK_STATUS", "kind": "TASK",
-                "response": f"Task {task.task_id} is {task.status.value}. No work was executed.",
+                "response": f"Task {task.task_id} is {owner_state}. No work was executed.",
                 "transcript_persisted": False}
     # V14.31: only a narrow read-only natural reminder command is safe without
     # guessing a timezone or allowing model output to mutate records.  Creation,
     # completion, and cancellation remain on their authenticated CSRF routes.
     if low_goal in {"show my reminders", "list my reminders", "show reminders"}:
-        from orchestration.reminders import list_reminders
-        rows = await asyncio.to_thread(list_reminders, owner, limit=20)
+        from orchestration.reminders import list_reminders_result
+        rows, reminder_status = await asyncio.to_thread(list_reminders_result, owner, limit=20)
+        if reminder_status != "OK":
+            return JSONResponse({"ok": False, "error": "reminder_storage_unavailable",
+                                 "response": "Reminder storage is temporarily unavailable. No reminder status was returned."}, status_code=503)
         if not rows:
             text = "You have no stored reminders."
         else:
@@ -1396,9 +2799,12 @@ async def private_conversation(request: Request, body: PrivateConversationReques
         # Natural mutations deliberately accept only a small deterministic
         # grammar.  A saved owner timezone is mandatory; request text never
         # supplies or overrides it.
-        from orchestration.owner_settings import get_timezone
+        from orchestration.owner_settings import get_timezone_result
         from orchestration.natural_reminders import parse_scheduled_reminder
-        zone = await asyncio.to_thread(get_timezone, owner)
+        zone, timezone_status = await asyncio.to_thread(get_timezone_result, owner)
+        if timezone_status != "OK":
+            return JSONResponse({"ok": False, "error": "timezone_storage_unavailable",
+                                 "response": "Timezone storage is temporarily unavailable. No reminder was created."}, status_code=503)
         parsed, code = parse_scheduled_reminder(goal, zone)
         if code == "TIMEZONE_REQUIRED":
             text = "Set your IANA timezone in Private Memory settings before creating a reminder. Nothing was created."
@@ -1417,6 +2823,15 @@ async def private_conversation(request: Request, body: PrivateConversationReques
             else:
                 text = "The reminder was not saved. Nothing was created."
         return {"ok": True, "status": "REMINDER_CLARIFICATION", "kind": "REMINDER",
+                "response": text, "transcript_persisted": False}
+    # This phrase reaches only the existing configured-owner LocalGitConnector
+    # status operation. It accepts no browser path, model-selected action, or
+    # free-form command, and it never mutates files.
+    from orchestration.local_workspace_status import is_workspace_inspection_request, report_workspace_status
+    if is_workspace_inspection_request(goal):
+        session_key = str(session_of(request).get("session_id_hash") or "").strip()[:64]
+        status, text = await asyncio.to_thread(report_workspace_status, owner, session_key, "show my workspace status")
+        return {"ok": status == "SUCCESS", "status": status, "kind": "WORKSPACE_INSPECTION",
                 "response": text, "transcript_persisted": False}
     if low_goal == "forget this conversation":
         count = await asyncio.to_thread(delete_thread, owner, thread_id=str(body.thread_id or "default"))
@@ -1438,7 +2853,7 @@ async def private_conversation(request: Request, body: PrivateConversationReques
         )
         return {"ok": True, "status": "TRIAGED", "kind": "MEMORY_READ",
                 "response": direct_fact, "transcript_persisted": bool(persisted)}
-    from core.v14.request_triage import _default_converse, triage
+    from core.v14.request_triage import default_converse_result, triage
     # The dashboard selector is a response-style/capture preference only, but
     # the responder must receive it for this private text route just as the
     # trusted voice path does.  Keep it request-scoped so concurrent owners or
@@ -1449,17 +2864,71 @@ async def private_conversation(request: Request, body: PrivateConversationReques
         set_response_language_hint,
         set_response_thread_hint,
     )
+    # The middleware has already verified ASK + CSRF for this POST.  Build an
+    # optional test-only context defensively from the same authenticated
+    # session; absence or mismatch simply leaves the longstanding local path
+    # in place.  No real provider can be selected by these request fields.
+    from orchestration.conversation.hybrid_routing import (
+        prepare_synthetic_hybrid_context,
+        reset_hybrid_request_context,
+        set_hybrid_request_context,
+    )
+    authenticated_session = session_of(request)
+    try:
+        request_csrf = str(getattr(request, "headers", {}).get("x-doom-csrf", ""))
+    except Exception:
+        request_csrf = ""
+    hybrid_context = prepare_synthetic_hybrid_context(
+        provider=body.synthetic_provider,
+        model=body.synthetic_model,
+        consent_nonce=body.synthetic_consent_nonce,
+        owner_id=owner,
+        session_id_hash=authenticated_session.get("session_id_hash"),
+        text=goal,
+        csrf_valid=csrf_matches(request_csrf, authenticated_session),
+    )
+    hybrid_token = set_hybrid_request_context(hybrid_context)
     language_token = set_response_language_hint(str(body.language or ""))
     thread_token = set_response_thread_hint(str(body.thread_id or "default"))
+    triage_started = monotonic_ms()
+    triage_latency_ms = 0
     try:
         result = await asyncio.to_thread(
             triage, goal,
-            converse=lambda text: _default_converse(text, owner, "v14_owner_default"),
+            # The bounded, owner-scoped thread identifier is presentation/context
+            # selection only, but it must not collapse every dashboard thread into
+            # one process-local responder thread.
+            converse=lambda text: default_converse_result(text, owner, str(body.thread_id or "default")[:64]),
         )
+    except asyncio.CancelledError:
+        # Cancellation is observable only as a bounded outcome/timing category;
+        # it still propagates exactly as before and never persists a transcript.
+        from orchestration.conversation.private_latency import record_private_conversation_latency
+        try:
+            record_private_conversation_latency(
+                outcome="CANCELLED", total_latency_ms=monotonic_ms() - request_started,
+                triage_latency_ms=monotonic_ms() - triage_started,
+            )
+        except Exception:
+            pass
+        raise
+    except Exception:
+        from orchestration.conversation.private_latency import record_private_conversation_latency
+        try:
+            record_private_conversation_latency(
+                outcome="FAILED", total_latency_ms=monotonic_ms() - request_started,
+                triage_latency_ms=monotonic_ms() - triage_started,
+            )
+        except Exception:
+            pass
+        raise
     finally:
+        reset_hybrid_request_context(hybrid_token)
+        triage_latency_ms = max(0, monotonic_ms() - triage_started)
         reset_response_thread_hint(thread_token)
         reset_response_language_hint(language_token)
-    if result.kind.value == "CONVERSATION" and str(result.text or "").strip():
+    if (result.kind.value == "CONVERSATION" and result.response_status == "SUCCESS"
+            and str(result.text or "").strip()):
         from orchestration.conversation.durable_history import record_exchange
         saved = await asyncio.to_thread(
             record_exchange, owner, goal, result.text,
@@ -1469,15 +2938,261 @@ async def private_conversation(request: Request, body: PrivateConversationReques
         # only a non-sensitive persistence status for the dashboard.
     else:
         saved = False
+    # This best-effort in-memory observation is explicitly feature-gated.  It
+    # contains only rounded durations and an allowlisted response category; its
+    # failure cannot change the response, storage, provider calls, or routing.
+    from orchestration.conversation.private_latency import record_private_conversation_latency
+    try:
+        record_private_conversation_latency(
+            outcome=getattr(result, "response_status", "FAILED"),
+            total_latency_ms=monotonic_ms() - request_started,
+            triage_latency_ms=triage_latency_ms,
+            context_latency_ms=getattr(result, "context_latency_ms", 0),
+            prompt_latency_ms=getattr(result, "prompt_latency_ms", 0),
+            provider_latency_ms=getattr(result, "inference_latency_ms", 0),
+        )
+    except Exception:
+        pass
     return {"ok": True, "status": "TRIAGED", "kind": result.kind.value,
-            "response": result.text, "transcript_persisted": bool(saved)}
+            "response": result.text, "response_status": result.response_status,
+            # Timing is deliberately coarse and content-free. It helps the
+            # dashboard distinguish local-model delay from a stalled request
+            # without exposing prompts, private context, or provider headers.
+            "model_latency_ms": max(0, int(getattr(result, "model_latency_ms", 0) or 0)),
+            "context_latency_ms": max(0, int(getattr(result, "context_latency_ms", 0) or 0)),
+            "prompt_latency_ms": max(0, int(getattr(result, "prompt_latency_ms", 0) or 0)),
+            "inference_latency_ms": max(0, int(getattr(result, "inference_latency_ms", 0) or 0)),
+            "model": str(getattr(result, "model_name", "") or "")[:96],
+            "model_usage": dict(getattr(result, "model_usage", {}) or {}),
+            "latency_ms": max(0, monotonic_ms() - request_started),
+            "transcript_persisted": bool(saved)}
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Streaming conversation endpoint (V14.77)
+# ─────────────────────────────────────────────────────────────────────────────
+
+@app.websocket("/ws/conversation/stream")
+async def websocket_conversation_stream_endpoint(websocket: WebSocket):
+    """
+    WebSocket endpoint for streaming conversation responses.
+    
+    Client sends: {"text": "...", "lang": "en", "thread_id": "default", "generation_id": "..."}
+    Server streams: {"type": "text_delta", "text": "..."}
+                   {"type": "completion", "generation_id": "..."}
+                   {"type": "error", "error": "..."}
+    """
+    await websocket.accept()
+    
+    # Get authenticated session
+    try:
+        authenticated_session = session_of(websocket)
+        owner = str(authenticated_session.get("owner_id") or "").strip()[:64]
+        if not owner:
+            await websocket.close(code=4003)
+            return
+    except Exception:
+        await websocket.close(code=4003)
+        return
+    
+    try:
+        while True:
+            data = await websocket.receive_json()
+            text = (data.get("text") or "").strip()
+            lang = (data.get("lang") or "").strip()[:8] or None
+            thread_id = (data.get("thread_id") or "default")[:64]
+            generation_id = data.get("generation_id") or new_generation_id()
+            
+            if not text:
+                await websocket.send_json({"type": "error", "error": "Empty text"})
+                continue
+            
+            # Resolve canonical thread ID and conversation ID
+            thread_id = resolve_thread_id(owner, thread_id)
+            conversation_id = resolve_conversation_id(owner, thread_id)
+            
+            # Validate thread ownership
+            if not validate_voice_thread_access(owner, thread_id):
+                await websocket.send_json({"type": "error", "error": "THREAD_ACCESS_DENIED", "generation_id": generation_id})
+                continue
+            
+            # Register generation for cancellation
+            cancel_event = register_cancellation(generation_id)
+            
+            if not text:
+                await websocket.send_json({"type": "error", "error": "Empty text"})
+                continue
+            
+            # Check if muted
+            voice = get_dashboard_voice()
+            if voice.is_muted():
+                await websocket.send_json({"type": "error", "error": "Muted"})
+                continue
+            
+            # Check language availability
+            from core.v14.dashboard_voice import local_speech_available
+            if not local_speech_available(lang):
+                await websocket.send_json({"type": "error", "error": "UNAVAILABLE_LANGUAGE"})
+                continue
+            
+            # Use model router for streaming
+            from core.model_router import model_router
+            from models.base_provider import StreamEvent, StreamEventType
+            from core.cost_guard.invoke import authorize_llm_provider
+            from core.cost_guard.types import CostClass, CostGuardBlockedError
+            from core.v14.request_triage import triage, classify
+            from orchestration.conversation.respond import (
+                reset_response_language_hint,
+                reset_response_thread_hint,
+                set_response_language_hint,
+                set_response_thread_hint,
+            )
+            from orchestration.conversation.hybrid_routing import (
+                prepare_synthetic_hybrid_context,
+                reset_hybrid_request_context,
+                set_hybrid_request_context,
+            )
+            from core.v14.request_triage import default_converse_result
+            from orchestration.conversation.prompt import SYSTEM_PROMPT
+            from orchestration.conversation.context import build_streaming_system_prompt
+            
+            # Send generation started event
+            await websocket.send_json({"type": "started", "generation_id": generation_id})
+            
+            full_text = ""
+            stream_error = None
+            hybrid_token = None
+            language_token = None
+            thread_token = None
+            
+            try:
+                # Set up language hints
+                language_token = set_response_language_hint(str(lang or ""))
+                thread_token = set_response_thread_hint(str(thread_id or "default"))
+                
+                # Prepare hybrid context
+                hybrid_context = prepare_synthetic_hybrid_context(
+                    provider=data.get("synthetic_provider"),
+                    model=data.get("synthetic_model"),
+                    consent_nonce=data.get("synthetic_consent_nonce"),
+                    owner_id=owner,
+                    session_id_hash=authenticated_session.get("session_id_hash"),
+                    text=text,
+                    csrf_valid=True,
+                )
+                hybrid_token = set_hybrid_request_context(hybrid_context)
+                
+                # Determine task type from message classification (fast_conversation for simple greetings, general for conversations)
+                from core.v14.request_triage import TriageKind
+                task_kind = classify(text)
+                task_type = "fast_conversation" if task_kind == TriageKind.FAST_CONVERSATION else "general"
+                
+                # Build system prompt with cross-thread context for streaming
+                system_prompt = build_unified_system_prompt(
+                    owner_id=owner,
+                    thread_id=thread_id,
+                    query=text,
+                    system_prompt_base=SYSTEM_PROMPT,
+                    max_chars=3000,
+                    mode="streaming",
+                )
+                
+                # Register cancellation
+                register_cancellation(generation_id)
+                
+                # Use model router for streaming
+                async for event in model_router.stream(
+                    prompt=text,
+                    system_prompt=system_prompt,
+                    tools=None,
+                    task_type=task_type,
+                    capability="v8_respond",
+                    cancellation_generation=generation_id,
+                    conversation_id=conversation_id,
+                ):
+                    # Check for cancellation
+                    if is_cancelled(generation_id):
+                        break
+                    
+                    if event.type == StreamEventType.TEXT_DELTA:
+                        full_text = getattr(event, 'text', '')
+                        await websocket.send_json({
+                            "type": "text_delta",
+                            "text": event.text,
+                            "generation_id": generation_id,
+                        })
+                    elif event.type == StreamEventType.ERROR:
+                        await websocket.send_json({
+                            "type": "error",
+                            "error": event.error,
+                            "generation_id": generation_id,
+                        })
+                        break
+                    elif event.type == StreamEventType.COMPLETION:
+                        await websocket.send_json({
+                            "type": "completion",
+                            "generation_id": generation_id,
+                            "text": full_text,
+                        })
+                        # Persist the completed exchange to durable history
+                        if full_text and not is_cancelled(generation_id):
+                            try:
+                                from orchestration.conversation.shared_identity import persist_conversation_exchange
+                                persist_conversation_exchange(
+                                    owner_id=owner,
+                                    thread_id=thread_id,
+                                    user_text=text,
+                                    assistant_text=full_text,
+                                    channel="voice",
+                                    language=lang or "en",
+                                    generation_id=generation_id,
+                                )
+                            except Exception as e:
+                                # Log persistence failure but don't block WebSocket response
+                                import logging
+                                logging.getLogger(__name__).error(
+                                    "voice_stream_persistence_failed",
+                                    extra={
+                                        "owner": owner[:8] + "..." if len(owner) > 8 else owner,
+                                        "thread": thread_id[:8] + "..." if len(thread_id) > 8 else thread_id,
+                                        "generation_id": generation_id,
+                                        "error": str(e)[:200],
+                                    }
+                                )
+                        break
+                
+            except CostGuardBlockedError:
+                await websocket.send_json({
+                    "type": "error",
+                    "error": "LOCAL_MODEL_UNAVAILABLE",
+                    "generation_id": generation_id,
+                })
+            except Exception as e:
+                await websocket.send_json({
+                    "type": "error",
+                    "error": str(e),
+                    "generation_id": generation_id,
+                })
+            finally:
+                # Cleanup
+                reset_hybrid_request_context(hybrid_token)
+                reset_response_thread_hint(thread_token)
+                reset_response_language_hint(language_token)
+                cleanup_cancellation(generation_id)
+            
+    except WebSocketDisconnect:
+        pass
+    except Exception:
+        pass
 
 
 @app.get("/api/conversation/history")
 async def private_conversation_history(request: Request, thread_id: str = "default", limit: int = 20):
     owner = str(session_of(request).get("owner_id") or "").strip()[:64]
-    from orchestration.conversation.durable_history import list_exchanges
-    rows = await asyncio.to_thread(list_exchanges, owner, thread_id=thread_id, limit=limit)
+    from orchestration.conversation.durable_history import list_exchanges_result
+    rows, history_status = await asyncio.to_thread(list_exchanges_result, owner, thread_id=thread_id, limit=limit)
+    if history_status != "OK":
+        return JSONResponse({"ok": False, "error": "history_storage_unavailable"}, status_code=503)
     return {"ok": True, "thread_id": str(thread_id or "default")[:64], "exchanges": [
         {"user": row.user_text, "assistant": row.assistant_text, "language": row.language, "created_at": row.created_at}
         for row in rows
@@ -1487,8 +3202,10 @@ async def private_conversation_history(request: Request, thread_id: str = "defau
 @app.get("/api/conversation/threads")
 async def private_conversation_threads(request: Request, limit: int = 30):
     owner = str(session_of(request).get("owner_id") or "").strip()[:64]
-    from orchestration.conversation.durable_history import list_threads
-    rows = await asyncio.to_thread(list_threads, owner, limit=limit)
+    from orchestration.conversation.durable_history import list_threads_result
+    rows, history_status = await asyncio.to_thread(list_threads_result, owner, limit=limit)
+    if history_status != "OK":
+        return JSONResponse({"ok": False, "error": "history_storage_unavailable"}, status_code=503)
     return {"ok": True, "threads": [
         {"thread_id": row.thread_id, "exchanges": row.exchanges, "updated_at": row.updated_at}
         for row in rows
@@ -1498,8 +3215,10 @@ async def private_conversation_threads(request: Request, limit: int = 30):
 @app.get("/api/conversation/history/search")
 async def private_conversation_history_search(request: Request, query: str = "", thread_id: str = "default", limit: int = 20):
     owner = str(session_of(request).get("owner_id") or "").strip()[:64]
-    from orchestration.conversation.durable_history import search_exchanges
-    rows = await asyncio.to_thread(search_exchanges, owner, query, thread_id=thread_id, limit=limit)
+    from orchestration.conversation.durable_history import search_exchanges_result
+    rows, history_status = await asyncio.to_thread(search_exchanges_result, owner, query, thread_id=thread_id, limit=limit)
+    if history_status != "OK":
+        return JSONResponse({"ok": False, "error": "history_storage_unavailable"}, status_code=503)
     return {"ok": True, "thread_id": str(thread_id or "default")[:64], "exchanges": [
         {"user": row.user_text, "assistant": row.assistant_text, "language": row.language, "created_at": row.created_at}
         for row in rows
@@ -1529,13 +3248,15 @@ async def private_personal_memories(request: Request, query: str = "", limit: in
     owner = str(session_of(request).get("owner_id") or "").strip()[:64]
     if not owner:
         return JSONResponse({"ok": False, "error": "identity_required"}, status_code=401)
-    from orchestration.conversation.personal_memory import list_personal_memories, search_personal_memories
+    from orchestration.conversation.personal_memory import list_personal_memories_result, search_personal_memories_result
     bounded = max(1, min(int(limit or 10), 20))
     query_text = str(query or "").strip()[:512]
     if query_text:
-        rows = await asyncio.to_thread(search_personal_memories, owner, query_text, limit=bounded)
+        rows, storage_status = await asyncio.to_thread(search_personal_memories_result, owner, query_text, limit=bounded)
     else:
-        rows = await asyncio.to_thread(list_personal_memories, owner, limit=bounded)
+        rows, storage_status = await asyncio.to_thread(list_personal_memories_result, owner, limit=bounded)
+    if storage_status != "OK":
+        return JSONResponse({"ok": False, "error": "memory_storage_unavailable"}, status_code=503)
     return {"ok": True, "memories": [
         {"fact_key": row.fact_key, "content": row.content} for row in rows
     ]}
@@ -1590,8 +3311,11 @@ def _reminder_public(row):
 async def list_owner_reminders(request: Request, limit: int = 30):
     """List owner reminders and surface due state; this does not claim notification delivery."""
     owner = str(session_of(request).get("owner_id") or "").strip()[:64]
-    from orchestration.reminders import list_reminders
-    rows = await asyncio.to_thread(list_reminders, owner, limit=limit)
+    from orchestration.reminders import list_reminders_result
+    rows, reminder_status = await asyncio.to_thread(list_reminders_result, owner, limit=limit)
+    if reminder_status != "OK":
+        return JSONResponse({"ok": False, "status": "REMINDER_STORAGE_UNAVAILABLE",
+                             "response": "Reminder storage is temporarily unavailable. No reminder status was returned."}, status_code=503)
     return {"ok": True, "reminders": [_reminder_public(row) for row in rows],
             "delivery_note": "Due reminders are shown while this dashboard is running; no notification is promised while DOOM is closed."}
 
@@ -1602,7 +3326,13 @@ async def create_owner_reminder(request: Request, body: ReminderCreateRequest):
     from orchestration.reminders import create_reminder
     ok, code, row = await asyncio.to_thread(create_reminder, owner, body.title, body.due_at, body.timezone)
     if not ok:
-        return JSONResponse({"ok": False, "status": code, "response": "Reminder was not created."}, status_code=400 if code in {"INVALID_REMINDER", "REMINDER_LIMIT"} else 503)
+        if code == "PAST_DUE":
+            return JSONResponse({"ok": False, "status": code, "response": "Reminder time must be in the future. Nothing was created."}, status_code=400)
+        if code == "DUPLICATE_REMINDER":
+            return JSONResponse({"ok": False, "status": code, "response": "A matching active reminder already exists. Nothing was created."}, status_code=409)
+        if code in {"INVALID_REMINDER", "REMINDER_LIMIT"}:
+            return JSONResponse({"ok": False, "status": code, "response": "Reminder was not created."}, status_code=400)
+        return JSONResponse({"ok": False, "status": code, "response": "Reminder storage is temporarily unavailable. No reminder was created."}, status_code=503)
     return {"ok": True, "status": code, "reminder": _reminder_public(row),
             "response": "Reminder committed locally. It will appear as due only while this dashboard is running."}
 
@@ -1612,7 +3342,8 @@ async def complete_owner_reminder(request: Request, reminder_id: str):
     owner = str(session_of(request).get("owner_id") or "").strip()[:64]
     from orchestration.reminders import complete_reminder
     if not await asyncio.to_thread(complete_reminder, owner, reminder_id):
-        return JSONResponse({"ok": False, "status": "NOT_FOUND_OR_NOT_ACTIVE"}, status_code=404)
+        return JSONResponse({"ok": False, "status": "NOT_FOUND_OR_NOT_ACTIVE",
+                             "response": "This reminder was not changed. It may already be completed or cancelled."}, status_code=404)
     return {"ok": True, "status": "COMPLETED", "response": "Reminder marked completed."}
 
 
@@ -1621,7 +3352,8 @@ async def cancel_owner_reminder(request: Request, reminder_id: str):
     owner = str(session_of(request).get("owner_id") or "").strip()[:64]
     from orchestration.reminders import cancel_reminder
     if not await asyncio.to_thread(cancel_reminder, owner, reminder_id):
-        return JSONResponse({"ok": False, "status": "NOT_FOUND_OR_NOT_ACTIVE"}, status_code=404)
+        return JSONResponse({"ok": False, "status": "NOT_FOUND_OR_NOT_ACTIVE",
+                             "response": "This reminder was not changed. It may already be completed or cancelled."}, status_code=404)
     return {"ok": True, "status": "CANCELLED", "response": "Reminder cancelled."}
 
 
@@ -1706,6 +3438,19 @@ def _v143_status_http(status) -> int:
     return 409
 
 
+def _v143_task_error(code: str, http_status: int):
+    """Bounded owner-facing status failure; never leak store exceptions/details."""
+    messages = {
+        "TASK_STATUS_UNAVAILABLE": "Task status is temporarily unavailable. No action was taken.",
+        "TASK_STATE_UNTRUSTWORTHY": "Task state cannot be verified. No action was taken.",
+        "TASK_NOT_FOUND": "That task is unavailable.",
+        "TASK_INTAKE_UNAVAILABLE": "Task preparation is temporarily unavailable. No action was taken.",
+    }
+    return JSONResponse({"ok": False, "error": code,
+                         "message": messages.get(code, "Task status is unavailable."),
+                         "recovery": "Review approvals later; no action was taken."}, status_code=http_status)
+
+
 def _v143_owner(request: Request):
     sess = session_of(request)
     owner = str(sess.get("owner_id") or "")
@@ -1713,6 +3458,182 @@ def _v143_owner(request: Request):
     if not owner or not session_hash:
         return None, None, JSONResponse({"ok": False, "error": "IDENTITY_REQUIRED"}, status_code=401)
     return owner, session_hash, None
+
+
+# --- Phase 4C.3B: disabled owner action preparation (never execution) -----------------------------
+
+def _owner_action_preparation_error(code: str, http_status: int = 409):
+    """Bounded response for the review-only draft path; do not leak roots or DB details."""
+    messages = {
+        "OWNER_ACTION_PREPARATION_DISABLED": "Action preparation is disabled.",
+        "ENROLLMENT_ADMIN_CONFIG_REQUIRED": "No approved workspace enrollment is configured.",
+        "WORKSPACE_ACCESS_DENIED": "This workspace is not available to this owner.",
+        "PREPARATION_STORE_UNAVAILABLE": "Action preparation is temporarily unavailable. No action was taken.",
+        "CANONICAL_ENROLLMENT_BINDING_UNSUPPORTED": "Approval cannot be queued safely for this workspace enrollment.",
+    }
+    return JSONResponse({"ok": False, "error": code,
+                         "message": messages.get(code, "Action preparation is unavailable."),
+                         "recovery": "No approval or filesystem action was created."}, status_code=http_status)
+
+
+def _owner_action_preparation_session(request: Request, *, mutation: bool):
+    """Use the normal ASK + CSRF boundary, then only identity from its session."""
+    session, err = _v8_ask_session(request, need_csrf=mutation)
+    if err:
+        return None, None, err
+    owner = str(session.get("owner_id") or "")
+    session_hash = str(session.get("session_id_hash") or "")
+    if not owner or not session_hash:
+        return None, None, JSONResponse({"ok": False, "error": "IDENTITY_REQUIRED"}, status_code=401)
+    return owner, session_hash, None
+
+
+def _owner_action_preparation_store(*, initialize: bool):
+    from core.v14.owner_action_preparation import DurableOwnerActionPreparationStore
+    store = DurableOwnerActionPreparationStore()
+    return (store, "OK") if not initialize or store.ensure_schema() else (None, "PREPARATION_STORE_UNAVAILABLE")
+
+
+def _owner_action_draft_view(record, *, include_content: bool = False):
+    # Owner-scoped review metadata only.  Hashes/enrollment IDs are deliberately
+    # not browser-visible; the client never submits an executable subject.
+    view = {"draft_id": record.draft_id, "action": record.action, "filename": record.filename,
+            "state": record.state, "created_unix_ms": record.created_unix_ms,
+            "expires_unix_ms": record.expires_unix_ms, "approval_queued": bool(record.approval_id)}
+    if include_content:
+        view["content"] = record.content
+    return view
+
+
+@app.get("/api/v14/action-preparation/enrollment")
+async def owner_action_enrollment_status(request: Request):
+    from core.v14.owner_action_preparation import enabled
+    owner, _session_hash, err = _owner_action_preparation_session(request, mutation=False)
+    if err:
+        return err
+    if not enabled():
+        return _owner_action_preparation_error("OWNER_ACTION_PREPARATION_DISABLED")
+    store, code = _owner_action_preparation_store(initialize=False)
+    if store is None:
+        return _owner_action_preparation_error(code, 503)
+    record, code = store.get_enrollment(owner)
+    if record is None:
+        return {"ok": True, "enrolled": False, "status": code}
+    return {"ok": True, "enrolled": record.state == "ACTIVE", "status": record.state,
+            "version": record.version, "updated_unix_ms": record.updated_unix_ms}
+
+
+@app.post("/api/v14/action-preparation/enrollment")
+async def owner_action_enroll(request: Request):
+    from core.v14.owner_action_preparation import configured_enrollment
+    owner, _session_hash, err = _owner_action_preparation_session(request, mutation=True)
+    if err:
+        return err
+    try:
+        body = await request.json()
+    except Exception:
+        body = None
+    if body != {}:  # enrollment has no browser-provided path or owner selector
+        return _owner_action_preparation_error("INVALID_ENROLLMENT_REQUEST", 400)
+    configured, code = configured_enrollment(owner)
+    if configured is None:
+        return _owner_action_preparation_error(code, 403 if code == "WORKSPACE_ACCESS_DENIED" else 409)
+    store, code = _owner_action_preparation_store(initialize=True)
+    if store is None:
+        return _owner_action_preparation_error(code, 503)
+    from core.v14 import approvals as ap
+    approval_store, _approval_status = ap.get_approval_store()
+    record, code = store.enroll(configured, approval_store=approval_store)
+    if record is None:
+        return _owner_action_preparation_error(code, 503 if code.endswith("UNAVAILABLE") else 409)
+    return {"ok": True, "enrolled": True, "status": record.state, "version": record.version}
+
+
+@app.post("/api/v14/action-preparation/drafts")
+async def owner_action_prepare_draft(request: Request):
+    from core.v14.owner_action_preparation import enabled
+    owner, _session_hash, err = _owner_action_preparation_session(request, mutation=True)
+    if err:
+        return err
+    if not enabled():
+        return _owner_action_preparation_error("OWNER_ACTION_PREPARATION_DISABLED")
+    try:
+        body = await request.json()
+    except Exception:
+        body = None
+    if type(body) is not dict or set(body) != {"filename", "content"}:
+        return _owner_action_preparation_error("INVALID_DRAFT_REQUEST", 400)
+    store, code = _owner_action_preparation_store(initialize=True)
+    if store is None:
+        return _owner_action_preparation_error(code, 503)
+    record, code = store.prepare(owner, body["filename"], body["content"])
+    if record is None:
+        return _owner_action_preparation_error(code, 503 if code.endswith("UNAVAILABLE") else 409)
+    return {"ok": True, "draft": _owner_action_draft_view(record, include_content=True)}
+
+
+@app.get("/api/v14/action-preparation/drafts/{draft_id}")
+async def owner_action_get_draft(request: Request, draft_id: str):
+    from core.v14.owner_action_preparation import enabled
+    owner, _session_hash, err = _owner_action_preparation_session(request, mutation=False)
+    if err:
+        return err
+    if not enabled():
+        return _owner_action_preparation_error("OWNER_ACTION_PREPARATION_DISABLED")
+    store, code = _owner_action_preparation_store(initialize=False)
+    if store is None:
+        return _owner_action_preparation_error(code, 503)
+    from core.v14 import approvals as ap
+    approval_store, _approval_status = ap.get_approval_store()
+    if approval_store is None:
+        return _owner_action_preparation_error("APPROVAL_STATUS_UNAVAILABLE", 503)
+    record, code = store.reconcile_approval_state(owner, draft_id, approval_store)
+    if record is None:
+        return _owner_action_preparation_error(code, 404 if code == "DRAFT_NOT_FOUND" else 503)
+    return {"ok": True, "draft": _owner_action_draft_view(record, include_content=True)}
+
+
+@app.post("/api/v14/action-preparation/drafts/{draft_id}/cancel")
+async def owner_action_cancel_draft(request: Request, draft_id: str):
+    from core.v14.owner_action_preparation import enabled
+    owner, _session_hash, err = _owner_action_preparation_session(request, mutation=True)
+    if err:
+        return err
+    if not enabled():
+        return _owner_action_preparation_error("OWNER_ACTION_PREPARATION_DISABLED")
+    store, code = _owner_action_preparation_store(initialize=True)
+    if store is None:
+        return _owner_action_preparation_error(code, 503)
+    from core.v14 import approvals as ap
+    approval_store, _approval_status = ap.get_approval_store()
+    code = store.cancel(owner, draft_id, approval_store=approval_store)
+    if code != "OK":
+        return _owner_action_preparation_error(code, 404 if code == "DRAFT_NOT_FOUND" else 409)
+    return {"ok": True, "draft_id": draft_id, "status": "CANCELLED"}
+
+
+@app.post("/api/v14/action-preparation/drafts/{draft_id}/queue-approval")
+async def owner_action_queue_approval(request: Request, draft_id: str):
+    """Queue one enrollment-bound canonical approval; never starts execution."""
+    from core.v14.owner_action_preparation import enabled
+    owner, _session_hash, err = _owner_action_preparation_session(request, mutation=True)
+    if err:
+        return err
+    if not enabled():
+        return _owner_action_preparation_error("OWNER_ACTION_PREPARATION_DISABLED")
+    store, code = _owner_action_preparation_store(initialize=True)
+    if store is None:
+        return _owner_action_preparation_error(code, 503)
+    from core.v14 import approvals as ap
+    approval_store, status = ap.get_approval_store()
+    if approval_store is None:
+        return _owner_action_preparation_error(status.value, 503)
+    record, code = store.queue_canonical_approval(owner, draft_id, approval_store, _session_hash)
+    if code in {"OK", "RECOVERED_ASSOCIATION"}:
+        return {"ok": True, "draft": _owner_action_draft_view(record), "approval_status": "PENDING", "executed": False}
+    if code == "DUPLICATE_QUEUE":
+        return {"ok": True, "draft": _owner_action_draft_view(record), "approval_status": "PENDING", "executed": False, "duplicate": True}
+    return _owner_action_preparation_error(code, 404 if code == "DRAFT_NOT_FOUND" else 409)
 
 
 @app.get("/api/v14/approvals")
@@ -1768,6 +3689,101 @@ async def v143_approve(request: Request, approval_id: str):
 @app.post("/api/v14/approvals/{approval_id}/reject")
 async def v143_reject(request: Request, approval_id: str):
     return await _v143_decide(request, approval_id, "reject")
+
+
+# --- Phase 3: disabled-by-default, authenticated two-step workspace intake -------------------------
+
+@app.post("/api/v14/multistep-workspace")
+async def v143_multistep_workspace(request: Request):
+    """Queue exactly two new-file actions. Never executes at intake."""
+    from types import SimpleNamespace
+    from core.v14 import approvals as ap
+    from core.v14 import multistep_actions as msa
+    from core.v14.approved_actions import FileIntent
+    owner, session_hash, err = _v143_owner(request)
+    if err:
+        return err
+    if not msa.enabled():
+        return JSONResponse({"ok": False, "error": "MULTISTEP_DISABLED"}, status_code=409)
+    try:
+        body = await request.json()
+        steps = body.get("steps") if isinstance(body, dict) else None
+        if not isinstance(steps, list) or len(steps) != 2:
+            raise ValueError
+        intents = []
+        for item in steps:
+            if not isinstance(item, dict) or set(item) != {"path", "content"}:
+                raise ValueError
+            path, content = item.get("path"), item.get("content")
+            if type(path) is not str or type(content) is not str:
+                raise ValueError
+            intents.append(FileIntent("WRITE_FILE", path, content=content))
+    except Exception:
+        return JSONResponse({"ok": False, "error": "INVALID_TASK"}, status_code=400)
+    try:
+        store, status = ap.get_approval_store()
+    except Exception:
+        return _v143_task_error("TASK_INTAKE_UNAVAILABLE", 503)
+    if store is None:
+        return _v143_task_error("TASK_INTAKE_UNAVAILABLE", 503)
+    try:
+        task, code = msa.prepare_two_file_creation(
+            intents[0], intents[1], "dashboard", SimpleNamespace(owner_id=owner, session_id=session_hash),
+            store=store, registry=None,
+        )
+    except Exception:
+        return _v143_task_error("TASK_INTAKE_UNAVAILABLE", 503)
+    if task is None:
+        return JSONResponse({"ok": False, "error": code}, status_code=409)
+    return {"ok": True, "task_id": task.task_id, "approval_ids": [task.first_approval_id, task.second_approval_id],
+            "status": "PENDING"}
+
+
+@app.get("/api/v14/multistep-workspace/history")
+async def v143_multistep_workspace_history(request: Request, limit: int = 10):
+    """ASK-authenticated, read-only history over canonical task-bound approvals."""
+    from core.v14 import approvals as ap
+    from core.v14 import multistep_actions as msa
+    owner, _session_hash, err = _v143_owner(request)
+    if err:
+        return err
+    try:
+        store, _status = ap.get_approval_store()
+    except Exception:
+        return _v143_task_error("TASK_STATUS_UNAVAILABLE", 503)
+    if store is None:
+        return _v143_task_error("TASK_STATUS_UNAVAILABLE", 503)
+    history, code = msa.task_history(store, owner, limit=limit)
+    if code == msa.TASK_STATUS_UNAVAILABLE:
+        return _v143_task_error(code, 503)
+    if code == msa.TASK_STATE_UNTRUSTWORTHY:
+        return _v143_task_error(code, 409)
+    return {"ok": True, "history": list(history)}
+
+
+@app.get("/api/v14/multistep-workspace/{task_id}")
+async def v143_multistep_workspace_status(request: Request, task_id: str):
+    from core.v14 import approvals as ap
+    from core.v14 import multistep_actions as msa
+    owner, _session_hash, err = _v143_owner(request)
+    if err:
+        return err
+    # Read-only recovery visibility remains available even when new mutation
+    # intake is disabled. It still requires the existing ASK session.
+    try:
+        store, status = ap.get_approval_store()
+    except Exception:
+        return _v143_task_error("TASK_STATUS_UNAVAILABLE", 503)
+    if store is None:
+        return _v143_task_error("TASK_STATUS_UNAVAILABLE", 503)
+    task_status, steps = msa.task_status(store, owner, str(task_id or ""))
+    if task_status == msa.TASK_STATUS_UNAVAILABLE:
+        return _v143_task_error(task_status, 503)
+    if task_status == msa.TASK_STATE_UNTRUSTWORTHY:
+        return _v143_task_error(task_status, 409)
+    if task_status == msa.TASK_NOT_FOUND:
+        return _v143_task_error(task_status, 404)
+    return {"ok": True, "task_id": str(task_id), "status": task_status, "steps": list(steps)}
 
 
 # --- V14.7.1: approval of plans stashed by the supervised Cognitive OS ----------------------------
@@ -2675,6 +4691,62 @@ class VoiceLanguageRequest(BaseModel):
     language: str
 
 
+_VOICE_STT_MAX_BYTES = 4 * 1024 * 1024
+_VOICE_STT_MIME = frozenset({"audio/wav", "audio/x-wav", "audio/wave"})
+
+
+def _voice_stt_result(result: Any) -> Dict[str, Any]:
+    """Project local STT results without retaining audio, detail, or transcript in diagnostics."""
+    if bool(getattr(result, "ok", False)) and str(getattr(result, "text", "") or "").strip():
+        return {"ok": True, "status": "TRANSCRIBED", "stage": "STT_COMPLETED", "text": str(result.text).strip(),
+                "language": str(getattr(result, "language", "") or "")[:12]}
+    code = str(getattr(result, "code", "") or "STT_FAILED")[:64]
+    return {"ok": False, "status": "TRANSCRIPTION_FAILED", "stage": "STT_REJECTED", "code": code}
+
+
+@app.post("/api/voice/transcribe")
+async def voice_transcribe(request: Request, language: Optional[str] = Query(default=None, max_length=12)):
+    """Transcribe one browser-captured WAV locally; no audio is persisted or logged."""
+    content_type = str(request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+    if content_type not in _VOICE_STT_MIME:
+        raise HTTPException(status_code=415, detail="Unsupported local audio format")
+    declared = request.headers.get("content-length")
+    if declared and (not declared.isdigit() or int(declared) > _VOICE_STT_MAX_BYTES):
+        raise HTTPException(status_code=413, detail="Audio request is too large")
+    wav_bytes = await request.body()
+    if len(wav_bytes) > _VOICE_STT_MAX_BYTES:
+        raise HTTPException(status_code=413, detail="Audio request is too large")
+    if len(wav_bytes) < 44 or wav_bytes[:4] != b"RIFF" or wav_bytes[8:12] != b"WAVE":
+        raise HTTPException(status_code=415, detail="Unsupported local audio format")
+    requested_language = str(language or "").strip().lower()
+    # The browser may offer a bounded locale hint. It is never identity or
+    # authority; unsupported/auto values retain the owner-selected server mode.
+    hint = requested_language if requested_language in _VOICE_LANGUAGE_MODES - {"auto"} else _voice_language_hint()
+    from core.stt.local_whisper import local_stt
+    # Default-off H5 observation: service timing only.  It deliberately never
+    # receives WAV bytes, duration, transcript, owner/session, or exception text.
+    from orchestration.conversation.voice_latency import monotonic_ms, record_voice_latency
+    started = monotonic_ms()
+    try:
+        result = await asyncio.wait_for(asyncio.to_thread(local_stt.transcribe_wav_bytes, wav_bytes, hint), timeout=45)
+    except asyncio.TimeoutError:
+        record_voice_latency(operation="VOICE_TRANSCRIPTION", outcome="STT_TIMEOUT",
+                             total_latency_ms=monotonic_ms() - started, completion_kind="STT_RESPONSE")
+        raise HTTPException(status_code=504, detail="Local transcription timed out")
+    except Exception:
+        # A local runtime fault is intentionally bounded; never leak an audio path,
+        # provider exception, transcript, or environment data to the browser.
+        record_voice_latency(operation="VOICE_TRANSCRIPTION", outcome="STT_SERVICE_FAILED",
+                             total_latency_ms=monotonic_ms() - started, completion_kind="STT_RESPONSE")
+        return JSONResponse({"ok": False, "status": "TRANSCRIPTION_FAILED", "stage": "STT_SERVICE_FAILED",
+                             "code": "STT_SERVICE_FAILED"}, status_code=503)
+    payload = _voice_stt_result(result)
+    record_voice_latency(operation="VOICE_TRANSCRIPTION",
+                         outcome="TRANSCRIBED" if payload["ok"] else "STT_REJECTED",
+                         total_latency_ms=monotonic_ms() - started, completion_kind="STT_RESPONSE")
+    return payload
+
+
 @app.post("/api/clap/enabled")
 async def clap_sensor_enabled(req: ClapEnabledRequest):
     """The owner's MIC switch also governs the server-side clap sensor (boundary: owner session + CSRF + origin)."""
@@ -2707,17 +4779,30 @@ async def retired_edge_tts_endpoint():
     return JSONResponse({"status": "tts_retired", "message": "Use POST /api/voice/speak (local V9 voice)."}, status_code=410)
 
 
+def _voice_session_scope(request: Request) -> str:
+    """Opaque authenticated scope for dashboard-voice lifecycle presentation.
+
+    This does not create identity or authorize speech; the security boundary
+    already authenticated the request.  It only prevents one session from
+    observing or stopping another session's process-global V9 playback.
+    """
+    sess = session_of(request)
+    owner = str(sess.get("owner_id") or "")
+    session_hash = str(sess.get("session_id_hash") or "")
+    return f"{owner}:{session_hash}" if owner and session_hash else ""
+
+
 @app.get("/api/voice/state")
-async def voice_state():
+async def voice_state(request: Request):
     from core.v14.dashboard_voice import get_dashboard_voice
-    return {"ok": True, **get_dashboard_voice().state()}
+    return {"ok": True, **get_dashboard_voice().state(_voice_session_scope(request))}
 
 
 @app.post("/api/voice/stop")
-async def voice_stop():
+async def voice_stop(request: Request):
     """A newer request has the floor: cut the speech in progress (boundary: owner session + CSRF + origin)."""
     from core.v14.dashboard_voice import get_dashboard_voice
-    return {"ok": True, **await asyncio.to_thread(get_dashboard_voice().stop)}
+    return {"ok": True, **await asyncio.to_thread(get_dashboard_voice().stop, _voice_session_scope(request))}
 
 
 @app.post("/api/voice/end_conversation")
@@ -2733,21 +4818,315 @@ async def voice_end_conversation():
 
 
 @app.post("/api/voice/mute")
-async def voice_set_mute(req: VoiceMuteRequest):
+async def voice_set_mute(req: VoiceMuteRequest, request: Request):
     """The dashboard's speaker toggle. Only the owner's explicit choice changes it; nothing here ever un-mutes by itself."""
     from core.v14.dashboard_voice import get_dashboard_voice
-    return {"ok": True, **get_dashboard_voice().set_muted(bool(req.muted))}
+    return {"ok": True, **get_dashboard_voice().set_muted(bool(req.muted), _voice_session_scope(request))}
 
 
 @app.post("/api/voice/speak")
-async def voice_speak(req: VoiceSpeakRequest):
+async def voice_speak(req: VoiceSpeakRequest, request: Request):
     """Speak a dashboard response with the V9 voice. Returns a status the UI always shows (QUEUED, MUTED, UNAVAILABLE...)."""
     from core.v14.dashboard_voice import MAX_REQUEST_CHARS, get_dashboard_voice
     if len(req.text or "") > MAX_REQUEST_CHARS:
         raise HTTPException(status_code=413, detail="Text too long")
     lang = (req.lang or "").strip()[:8] or None
-    result = await asyncio.to_thread(get_dashboard_voice().speak, req.text, lang)
+    from orchestration.conversation.voice_latency import monotonic_ms, record_voice_latency
+    started = monotonic_ms()
+    try:
+        result = await asyncio.to_thread(get_dashboard_voice().speak, req.text, lang, _voice_session_scope(request))
+    except Exception:
+        record_voice_latency(operation="VOICE_SPEECH_QUEUE", outcome="FAILED",
+                             total_latency_ms=monotonic_ms() - started, completion_kind="V9_QUEUE_DECISION")
+        raise
+    record_voice_latency(operation="VOICE_SPEECH_QUEUE", outcome=result.get("status"),
+                         total_latency_ms=monotonic_ms() - started, completion_kind="V9_QUEUE_DECISION")
     return {"ok": result.get("status") in ("QUEUED", "MUTED", "DUPLICATE", "EMPTY"), **result}
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Streaming conversation endpoint (V14.77)
+# ─────────────────────────────────────────────────────────────────────────────
+
+@app.websocket("/ws/conversation")
+async def websocket_conversation_endpoint(websocket: WebSocket):
+    """
+    WebSocket endpoint for streaming conversation responses.
+    
+    Client sends: {"text": "...", "lang": "en", "generation_id": "..."}
+    Server streams: {"type": "text_delta", "text": "..."}
+                   {"type": "completion", "generation_id": "..."}
+                   {"type": "error", "error": "..."}
+    """
+    await websocket.accept()
+    scope = _voice_session_scope(websocket)
+    if not scope:
+        await websocket.close(code=4003)
+        return
+    
+    # Get authenticated session
+    try:
+        authenticated_session = session_of(websocket)
+        owner = str(authenticated_session.get("owner_id") or "").strip()[:64]
+        if not owner:
+            await websocket.close(code=4003)
+            return
+    except Exception:
+        await websocket.close(code=4003)
+        return
+        try:
+            while True:
+                data = await websocket.receive_json()
+                text = (data.get("text") or "").strip()
+                lang = (data.get("lang") or "").strip()[:8] or None
+                generation_id = data.get("generation_id") or new_generation_id()
+                
+                if not text:
+                    await websocket.send_json({"type": "error", "error": "Empty text"})
+                    continue
+                
+                # Use default thread for voice WebSocket
+                thread_id = "default"
+                conversation_id = resolve_conversation_id(owner, thread_id)
+                
+                # Validate thread ownership
+                if not validate_voice_thread_access(owner, thread_id):
+                    await websocket.send_json({"type": "error", "error": "THREAD_ACCESS_DENIED", "generation_id": generation_id})
+                    continue
+                
+                # Register generation for cancellation
+                register_cancellation(generation_id)
+                
+                if not text:
+                    await websocket.send_json({"type": "error", "error": "Empty text"})
+                    continue
+                
+                # Check if muted
+                voice = get_dashboard_voice()
+                if voice.is_muted():
+                    await websocket.send_json({"type": "error", "error": "Muted"})
+                    continue
+                
+                # Check language availability
+                from core.v14.dashboard_voice import local_speech_available
+                if not local_speech_available(lang):
+                    await websocket.send_json({"type": "error", "error": "UNAVAILABLE_LANGUAGE"})
+                    continue
+                
+                # Use model router for streaming
+                from core.model_router import model_router
+                from models.base_provider import StreamEvent, StreamEventType
+                from core.v14.request_triage import classify, TriageKind
+        finally:
+            pass
+            
+            full_text = ""
+            stream_error = None
+            
+            # Determine task type from message classification
+            task_kind = classify(text)
+            task_type = "fast_conversation" if task_kind == TriageKind.FAST_CONVERSATION else "general"
+            
+            # Send generation started event
+            await websocket.send_json({"type": "started", "generation_id": generation_id})
+            
+            # Register cancellation
+            register_cancellation(generation_id)
+            
+            # Build system prompt with cross-thread context for streaming
+            system_prompt = build_unified_system_prompt(
+                owner_id=owner,
+                thread_id="default",
+                query=text,
+                system_prompt_base=SYSTEM_PROMPT,
+                max_chars=3000,
+                mode="streaming",
+            )
+            
+            # Use model router for streaming
+            try:
+                async for event in model_router.stream(
+                    prompt=text,
+                    system_prompt=system_prompt,
+                    tools=None,
+                    task_type=task_type,
+                    capability="v8_respond",
+                    cancellation_generation=generation_id,
+                    conversation_id=conversation_id,
+                ):
+                    # Check for cancellation
+                    if is_cancelled(generation_id):
+                        break
+                    
+                    if event.type == StreamEventType.TEXT_DELTA:
+                        full_text = getattr(event, 'text', '')
+                        await websocket.send_json({
+                            "type": "text_delta",
+                            "text": event.text,
+                            "generation_id": generation_id,
+                        })
+                    elif event.type == StreamEventType.ERROR:
+                        await websocket.send_json({
+                            "type": "error",
+                            "error": event.error,
+                            "generation_id": generation_id,
+                        })
+                        break
+                    elif event.type == StreamEventType.COMPLETION:
+                        await websocket.send_json({
+                            "type": "completion",
+                            "generation_id": generation_id,
+                            "text": full_text,
+                        })
+                        # Persist the completed exchange to durable history
+                        if full_text and not is_cancelled(generation_id):
+                            try:
+                                from orchestration.conversation.shared_identity import persist_conversation_exchange
+                                # Accept client-provided thread_id like stream endpoint does
+                                thread_id = data.get("thread_id") or "default"
+                                resolved_thread_id = resolve_thread_id(owner, thread_id)
+                                persist_conversation_exchange(
+                                    owner_id=owner,
+                                    thread_id=resolved_thread_id,
+                                    user_text=text,
+                                    assistant_text=full_text,
+                                    channel="voice",
+                                    language=lang or "en",
+                                    generation_id=generation_id,
+                                )
+                            except Exception as e:
+                                # Log persistence failure but don't block WebSocket response
+                                import logging
+                                logging.getLogger(__name__).error(
+                                    "voice_ws_persistence_failed",
+                                    extra={
+                                        "owner": owner[:8] + "..." if len(owner) > 8 else owner,
+                                        "thread": resolved_thread_id[:8] + "..." if len(resolved_thread_id) > 8 else resolved_thread_id,
+                                        "generation_id": generation_id,
+                                        "error": str(e)[:200],
+                                    }
+                                )
+                        break
+            except Exception as e:
+                await websocket.send_json({
+                    "type": "error",
+                    "error": str(e),
+                    "generation_id": generation_id,
+                })
+            finally:
+                cleanup_cancellation(generation_id)
+        return
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Optional ElevenLabs free-tier TTS (backend-only, owner-authorized, disabled by default)
+# ─────────────────────────────────────────────────────────────────────────────
+class CloudVoiceConsentRequest(BaseModel):
+    text: str
+
+
+class CloudVoiceSpeakRequest(BaseModel):
+    text: str
+    consent_token: str
+    lang: Optional[str] = None
+    voice_id: Optional[str] = None
+
+
+class CloudVoiceVoicesResponse(BaseModel):
+    ok: bool
+    voices: list[dict]
+
+
+@app.get("/api/voice/cloud/voices", response_model=CloudVoiceVoicesResponse)
+async def cloud_voice_voices(request: Request):
+    """Return the list of available ElevenLabs voices for the authenticated owner."""
+    from core.v14.elevenlabs_tts import get_elevenlabs_tts, CloudVoiceError
+    tts = get_elevenlabs_tts()
+    config = tts._config_loader()
+    if not config.ready:
+        raise HTTPException(status_code=503, detail=config.reason)
+    try:
+        import json
+        from urllib import request
+        headers = {
+            "Accept": "application/json",
+            "xi-api-key": config.api_key,
+            "User-Agent": "DOOM/14.66",
+        }
+        req = request.Request(
+            "https://api.elevenlabs.io/v1/voices",
+            headers=headers,
+            method="GET",
+        )
+        with request.urlopen(req, timeout=config.timeout_s) as resp:
+            content_type = str(resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if content_type != "application/json":
+                raise CloudVoiceError("VOICES_RESPONSE_INVALID", 502)
+            declared = resp.headers.get("Content-Length")
+            if declared and (not str(declared).isdigit() or int(declared) > 1_000_000):
+                raise CloudVoiceError("VOICES_RESPONSE_TOO_LARGE", 502)
+            raw = resp.read(1_000_000 + 1)
+        if len(raw) > 1_000_000:
+            raise CloudVoiceError("VOICES_RESPONSE_TOO_LARGE", 502)
+        payload = json.loads(raw.decode("utf-8"))
+        if not isinstance(payload, dict) or "voices" not in payload:
+            raise CloudVoiceError("VOICES_RESPONSE_INVALID", 502)
+        # Filter and format voices for the UI
+        voices = []
+        for v in payload.get("voices", []):
+            vid = str(v.get("voice_id", "") or "").strip()
+            name = str(v.get("name", "") or "").strip()
+            category = str(v.get("category", "") or "").strip()
+            if vid and name:
+                voices.append({"voice_id": vid, "name": name, "category": category})
+        return {"ok": True, "voices": voices}
+    except CloudVoiceError:
+        raise
+    except Exception:
+        raise HTTPException(status_code=502, detail="VOICES_FETCH_FAILED")
+
+
+@app.get("/api/voice/cloud/status")
+async def cloud_voice_status(request: Request):
+    """Return the ElevenLabs free-tier TTS configuration status (no secrets)."""
+    from core.v14.elevenlabs_tts import get_elevenlabs_tts
+    tts = get_elevenlabs_tts()
+    return {"ok": True, **tts.status()}
+
+
+@app.post("/api/voice/cloud/consent")
+async def cloud_voice_consent(req: CloudVoiceConsentRequest, request: Request):
+    """Issue a one-time consent token bound to the authenticated session and the exact normalized text."""
+    from core.v14.elevenlabs_tts import get_elevenlabs_tts, CloudVoiceError
+    tts = get_elevenlabs_tts()
+    scope = _voice_session_scope(request)
+    try:
+        result = tts.issue_consent(scope, req.text)
+    except CloudVoiceError as exc:
+        raise HTTPException(status_code=exc.http_status, detail=exc.code) from None
+    return {"ok": True, **result}
+
+
+@app.post("/api/voice/cloud/speak")
+async def cloud_voice_speak(req: CloudVoiceSpeakRequest, request: Request):
+    """Synthesize speech with ElevenLabs free-tier and return audio (audio/mpeg)."""
+    from core.v14.elevenlabs_tts import get_elevenlabs_tts, CloudVoiceError
+    tts = get_elevenlabs_tts()
+    scope = _voice_session_scope(request)
+    try:
+        speech = await asyncio.to_thread(tts.synthesize, scope, req.text, req.consent_token, req.lang, req.voice_id)
+    except CloudVoiceError as exc:
+        raise HTTPException(status_code=exc.http_status, detail=exc.code) from None
+    from fastapi.responses import Response
+    return Response(
+        content=speech.audio,
+        media_type=speech.content_type,
+        headers={
+            "Cache-Control": "no-store",
+            "X-DOOM-Voice-Provider": "elevenlabs",
+            "X-DOOM-Voice-Model": speech.model,
+            "X-DOOM-Voice-Chars": str(speech.chars),
+        },
+    )
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Music & Ambient DJ Track Presets
@@ -3247,12 +5626,23 @@ if not os.path.exists(static_dir):
     os.makedirs(static_dir, exist_ok=True)
 
 @app.get("/", response_class=HTMLResponse)
-async def serve_dashboard_root():
+async def serve_immersive_home():
+    """Primary Home: the immersive shell; APIs and ASK boundaries are unchanged."""
+    immersive_path = os.path.join(static_dir, "immersive.html")
+    if os.path.exists(immersive_path):
+        with open(immersive_path, "r", encoding="utf-8") as f:
+            return HTMLResponse(content=f.read(), headers={"Cache-Control": "no-cache, no-store, must-revalidate"})
+    return HTMLResponse(content="<h1>DOOM immersive Home static file missing</h1>", status_code=404)
+
+
+@app.get("/legacy.html", response_class=HTMLResponse)
+async def serve_legacy_dashboard():
+    """Temporary fallback for the previous dashboard; remove only after owner acceptance."""
     index_path = os.path.join(static_dir, "index.html")
     if os.path.exists(index_path):
         with open(index_path, "r", encoding="utf-8") as f:
             return HTMLResponse(content=f.read(), headers={"Cache-Control": "no-cache, no-store, must-revalidate"})
-    return HTMLResponse(content="<h1>DOOM HUD static file missing</h1>", status_code=404)
+    return HTMLResponse(content="<h1>DOOM legacy dashboard static file missing</h1>", status_code=404)
 
 @app.get("/css/style.css")
 async def serve_style_css():
@@ -3601,10 +5991,391 @@ async def get_memory_stats():
         raise HTTPException(status_code=500, detail=str(e))
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# Continuous Conversation WebSocket (V14.78)
+# ─────────────────────────────────────────────────────────────────────────────
+
+@app.websocket("/ws/conversation/continuous")
+async def websocket_continuous_conversation_endpoint(websocket: WebSocket):
+    """
+    WebSocket endpoint for continuous conversation with browser VAD.
+    
+    Client sends:
+    - {"type": "speech_start", "generation_id": "..."}  -- browser VAD detected speech start
+    - {"type": "speech_end", "audio_base64": "...", "generation_id": "..."}  -- browser VAD detected speech end with audio
+    - {"type": "interrupt", "generation_id": "..."}  -- user interrupted DOOM's response
+    - {"type": "ping"}  -- keepalive
+    
+    Server sends:
+    - {"type": "state", "state": "LISTENING|TRANSCRIBING|THINKING|RESPONDING|SPEAKING|INTERRUPTING|IDLE"}
+    - {"type": "transcript", "text": "...", "generation_id": "..."}
+    - {"type": "text_delta", "text": "...", "generation_id": "..."}
+    - {"type": "completion", "generation_id": "...", "text": "..."}
+    - {"type": "speaking_start", "generation_id": "..."}
+    - {"type": "speaking_end", "generation_id": "..."}
+    - {"type": "error", "error": "..."}
+    - {"type": "pong"}
+    """
+    await websocket.accept()
+    scope = _voice_session_scope(websocket)
+    if not scope:
+        await websocket.close(code=4003)
+        return
+    
+    # Get authenticated session
+    try:
+        authenticated_session = session_of(websocket)
+        owner = str(authenticated_session.get("owner_id") or "").strip()[:64]
+        session_id = str(authenticated_session.get("session_id") or "").strip()[:64]
+        if not owner or not session_id:
+            await websocket.close(code=4003)
+            return
+    except Exception:
+        await websocket.close(code=4003)
+        return
+    
+    # Resolve thread ID and conversation ID using shared identity
+    thread_id = f"continuous_{session_id}"
+    conversation_id = resolve_conversation_id(owner, thread_id)
+    conversation_id = resolve_conversation_id(owner, thread_id)
+    
+    # Initialize conversation lifecycle
+    from core.conversation.lifecycle import get_conversation_lifecycle, ConversationState
+    lifecycle = get_conversation_lifecycle()
+    lifecycle.create_conversation(conversation_id)
+    
+    # Set up sound detector continuous callbacks
+    from core.sound_detector import sound_detector
+    import base64
+    import asyncio
+    
+    current_generation = 0
+    accumulated_audio = bytearray()
+    is_receiving_audio = False
+    
+    async def handle_speech_start(data: dict):
+        nonlocal current_generation, accumulated_audio, is_receiving_audio
+        gen_id = data.get("generation_id") or new_generation_id()
+        current_generation = gen_id
+        accumulated_audio = bytearray()
+        is_receiving_audio = True
+        
+        # Register generation for cancellation
+        register_cancellation(gen_id)
+        
+        # Transition to SPEECH_DETECTED
+        lifecycle.transition(conversation_id, ConversationState.SPEECH_DETECTED, metadata={"generation_id": gen_id})
+        await websocket.send_json({"type": "state", "state": "SPEECH_DETECTED", "generation_id": gen_id})
+        
+        # Start continuous listening if not already
+        if not sound_detector._continuous_mode:
+            # Use 20x gain (26dB) for laptop microphone arrays
+            sound_detector.start_continuous_listening(gain=20.0)
+        
+        # Notify sound detector
+        sound_detector.notify_speech_start()
+        
+        # Transition to TRANSCRIBING
+        lifecycle.transition(conversation_id, ConversationState.TRANSCRIBING, metadata={"generation_id": gen_id})
+        await websocket.send_json({"type": "state", "state": "TRANSCRIBING", "generation_id": gen_id})
+    
+    async def handle_speech_end(data: dict):
+        nonlocal current_generation, accumulated_audio, is_receiving_audio
+        gen_id = data.get("generation_id") or current_generation
+        audio_b64 = data.get("audio_base64", "")
+        
+        if not audio_b64:
+            await websocket.send_json({"type": "error", "error": "No audio data", "generation_id": gen_id})
+            return
+        
+        try:
+            audio_bytes = base64.b64decode(audio_b64)
+        except Exception:
+            await websocket.send_json({"type": "error", "error": "Invalid audio data", "generation_id": gen_id})
+            return
+        
+        is_receiving_audio = False
+        
+        # Notify sound detector with audio
+        sound_detector.notify_speech_end(audio_bytes)
+        
+        # Transcribe
+        from core.stt.local_whisper import local_stt
+        result = await asyncio.to_thread(local_stt.transcribe_wav_bytes, audio_bytes)
+        
+        if not result.ok:
+            await websocket.send_json({"type": "error", "error": f"STT failed: {result.code}", "generation_id": gen_id})
+            lifecycle.transition(conversation_id, ConversationState.LISTENING)
+            await websocket.send_json({"type": "state", "state": "LISTENING", "generation_id": gen_id})
+            return
+        
+        transcript = result.text.strip()
+        if not transcript:
+            await websocket.send_json({"type": "error", "error": "No speech detected", "generation_id": gen_id})
+            lifecycle.transition(conversation_id, ConversationState.LISTENING)
+            await websocket.send_json({"type": "state", "state": "LISTENING", "generation_id": gen_id})
+            return
+        
+        # Register generation for cancellation
+        register_cancellation(gen_id)
+        
+        # Send transcript
+        await websocket.send_json({"type": "transcript", "text": transcript, "generation_id": gen_id})
+        
+        # Transition to THINKING
+        lifecycle.transition(conversation_id, ConversationState.THINKING, metadata={"generation_id": gen_id, "transcript": transcript})
+        await websocket.send_json({"type": "state", "state": "THINKING", "generation_id": gen_id})
+        
+        # Stream LLM response
+        from core.model_router import model_router
+        from models.base_provider import StreamEvent, StreamEventType
+        from core.cost_guard.invoke import authorize_llm_provider
+        from core.cost_guard.types import CostGuardBlockedError
+        from core.v14.request_triage import triage
+        from orchestration.conversation.respond import (
+            reset_response_language_hint, reset_response_thread_hint,
+            set_response_language_hint, set_response_thread_hint,
+        )
+        from orchestration.conversation.hybrid_routing import (
+            prepare_synthetic_hybrid_context, reset_hybrid_request_context, set_hybrid_request_context,
+        )
+        from core.v14.request_triage import default_converse_result
+        from orchestration.conversation.prompt import SYSTEM_PROMPT
+        from orchestration.conversation.context import build_streaming_system_prompt
+        from orchestration.conversation.shared_identity import (
+            new_generation_id,
+            persist_conversation_exchange,
+            register_cancellation,
+            cancel_generation,
+            is_cancelled,
+            cleanup_cancellation,
+            build_unified_system_prompt,
+        )
+        
+        full_text = ""
+        stream_error = None
+        
+        try:
+            # Set up language hints
+            lang_token = set_response_language_hint("en")
+            thread_token = set_response_thread_hint(thread_id)
+            
+            # Prepare hybrid context
+            hybrid_context = prepare_synthetic_hybrid_context(
+                provider=None, model=None, consent_nonce=None,
+                owner_id=owner, session_id_hash=authenticated_session.get("session_id_hash"),
+                text=transcript, csrf_valid=True,
+            )
+            hybrid_token = set_hybrid_request_context(hybrid_context)
+            
+            # Register generation for cancellation
+            register_cancellation(gen_id)
+            
+            # Transition to RESPONDING
+            lifecycle.transition(conversation_id, ConversationState.RESPONDING, metadata={"generation_id": gen_id})
+            await websocket.send_json({"type": "state", "state": "RESPONDING", "generation_id": gen_id})
+            
+            # Send generation started event
+            await websocket.send_json({"type": "started", "generation_id": gen_id})
+            
+            # Determine task type from transcript classification
+            from core.v14.request_triage import TriageKind
+            task_kind = classify(transcript)
+            task_type = "fast_conversation" if task_kind == TriageKind.FAST_CONVERSATION else "general"
+            
+            # Build system prompt with cross-thread context for streaming
+            system_prompt = build_unified_system_prompt(
+                owner_id=owner,
+                thread_id=thread_id,
+                query=transcript,
+                system_prompt_base=SYSTEM_PROMPT,
+                max_chars=3000,
+                mode="streaming",
+            )
+            
+            async for event in model_router.stream(
+                prompt=transcript,
+                system_prompt=system_prompt,
+                tools=None,
+                task_type=task_type,
+                capability="v8_respond",
+                cancellation_generation=gen_id,
+                conversation_id=conversation_id,
+            ):
+                # Check for interruption
+                conv = lifecycle.get_conversation(conversation_id)
+                if conv and conv.state == ConversationState.INTERRUPTING:
+                    break
+                
+                if event.type == StreamEventType.TEXT_DELTA:
+                    full_text += event.text
+                    await websocket.send_json({
+                        "type": "text_delta",
+                        "text": event.text,
+                        "generation_id": gen_id,
+                    })
+                elif event.type == StreamEventType.ERROR:
+                    await websocket.send_json({
+                        "type": "error",
+                        "error": event.error,
+                        "generation_id": gen_id,
+                    })
+                    stream_error = event.error
+                    break
+                elif event.type == StreamEventType.COMPLETION:
+                    break
+            
+            if stream_error:
+                lifecycle.transition(conversation_id, ConversationState.ERROR, metadata={"error": stream_error})
+                await websocket.send_json({"type": "state", "state": "ERROR", "generation_id": gen_id})
+                return
+            
+            if not full_text:
+                lifecycle.transition(conversation_id, ConversationState.LISTENING)
+                await websocket.send_json({"type": "state", "state": "LISTENING", "generation_id": gen_id})
+                return
+            
+            # Transition to SPEAKING
+            lifecycle.transition(conversation_id, ConversationState.SPEAKING, metadata={"generation_id": gen_id, "text": full_text})
+            await websocket.send_json({"type": "state", "state": "SPEAKING", "generation_id": gen_id})
+            await websocket.send_json({"type": "speaking_start", "generation_id": gen_id})
+            
+            # Speak with V9 voice
+            from core.v14.dashboard_voice import get_dashboard_voice, local_speech_available
+            if not local_speech_available("en"):
+                await websocket.send_json({"type": "error", "error": "UNAVAILABLE_LANGUAGE", "generation_id": gen_id})
+                return
+            
+            voice = get_dashboard_voice()
+            if voice.is_muted():
+                await websocket.send_json({"type": "error", "error": "Muted", "generation_id": gen_id})
+                return
+            
+            # Queue speech
+            speak_result = await asyncio.to_thread(voice.speak, full_text, "en", scope)
+            if speak_result.get("status") != "QUEUED":
+                await websocket.send_json({"type": "error", "error": speak_result.get("status"), "generation_id": gen_id})
+                return
+            
+            # Wait for speech to complete
+            await websocket.send_json({"type": "completion", "generation_id": gen_id, "text": full_text})
+            
+            # Poll for speech completion
+            for _ in range(120):  # Max 60 seconds
+                await asyncio.sleep(0.5)
+                state_info = voice.state(scope)
+                lifecycle_state = state_info.get("lifecycle", {})
+                if lifecycle_state.get("state") in ("COMPLETED", "IDLE", "UNAVAILABLE", "FAILED", "CANCELLED"):
+                    break
+            
+            await websocket.send_json({"type": "speaking_end", "generation_id": gen_id})
+            
+            # Record exchange in durable history for conversation context
+            try:
+                from orchestration.conversation.shared_identity import persist_conversation_exchange
+                persist_conversation_exchange(
+                    owner_id=owner,
+                    thread_id=thread_id,
+                    user_text=transcript,
+                    assistant_text=full_text,
+                    channel="continuous_voice",
+                    language="en",
+                    generation_id=gen_id,
+                )
+            except Exception as e:
+                # Log persistence failure but don't block WebSocket response
+                import logging
+                logging.getLogger(__name__).error(
+                    "continuous_voice_persistence_failed",
+                    extra={
+                        "owner": owner[:8] + "..." if len(owner) > 8 else owner,
+                        "thread": thread_id[:8] + "..." if len(thread_id) > 8 else thread_id,
+                        "generation_id": gen_id,
+                        "error": str(e)[:200],
+                    }
+                )
+            
+            # Return to LISTENING for next turn
+            lifecycle.transition(conversation_id, ConversationState.LISTENING, metadata={"generation_id": gen_id})
+            await websocket.send_json({"type": "state", "state": "LISTENING", "generation_id": gen_id})
+            
+        except CostGuardBlockedError:
+            await websocket.send_json({"type": "error", "error": "LOCAL_MODEL_UNAVAILABLE", "generation_id": gen_id})
+        except Exception as e:
+            await websocket.send_json({"type": "error", "error": str(e), "generation_id": gen_id})
+        finally:
+            # Cleanup
+            try:
+                reset_hybrid_request_context(hybrid_token)
+            except Exception:
+                pass
+            try:
+                reset_response_thread_hint(thread_token)
+            except Exception:
+                pass
+            try:
+                reset_response_language_hint(lang_token)
+            except Exception:
+                pass
+            cleanup_cancellation(gen_id)
+    
+    async def handle_interrupt(data: dict):
+        nonlocal current_generation
+        gen_id = data.get("generation_id") or current_generation
+        
+        # Interrupt current generation
+        lifecycle.interrupt(conversation_id, metadata={"interrupted_generation": gen_id})
+        await websocket.send_json({"type": "state", "state": "INTERRUPTING", "generation_id": gen_id})
+        
+        # Stop TTS
+        from core.v14.dashboard_voice import get_dashboard_voice
+        voice = get_dashboard_voice()
+        await asyncio.to_thread(voice.stop, scope)
+        
+        # Cancel LLM stream - will be handled by generation check in streaming loop
+        
+        # Cancel the generation
+        cancel_generation(gen_id)
+        
+        # Return to TRANSCRIBING to process new speech
+        lifecycle.transition(conversation_id, ConversationState.TRANSCRIBING)
+        await websocket.send_json({"type": "state", "state": "TRANSCRIBING", "generation_id": gen_id})
+    
+    try:
+        # Send initial state
+        await websocket.send_json({"type": "state", "state": "LISTENING", "generation_id": ""})
+        
+        while True:
+            data = await websocket.receive_json()
+            msg_type = data.get("type")
+            
+            if msg_type == "speech_start":
+                await handle_speech_start(data)
+            elif msg_type == "speech_end":
+                await handle_speech_end(data)
+            elif msg_type == "interrupt":
+                await handle_interrupt(data)
+            elif msg_type == "ping":
+                await websocket.send_json({"type": "pong"})
+            else:
+                await websocket.send_json({"type": "error", "error": f"Unknown message type: {msg_type}"})
+    
+    except WebSocketDisconnect:
+        pass
+    except Exception as e:
+        print(f"[CONTINUOUS WS] Error: {e}")
+    finally:
+        # Cleanup
+        sound_detector.stop_continuous_listening()
+        lifecycle.cancel(conversation_id)
+
+
+# Mount static files
 app.mount("/", StaticFiles(directory=static_dir, html=True), name="static")
 
 
 if __name__ == "__main__":
     import uvicorn
-    print("[*] Starting DOOM V3 OS Dashboard on http://localhost:8000 ...")
-    uvicorn.run(app, host=bind_host("DOOM_DASHBOARD_HOST"), port=8000, log_level="info")
+    port = int(os.getenv("DOOM_DASHBOARD_PORT", "8000"))
+    print(f"[*] Starting DOOM V3 OS Dashboard on http://localhost:{port} ...")
+    uvicorn.run(app, host=bind_host("DOOM_DASHBOARD_HOST"), port=port, log_level="info")
